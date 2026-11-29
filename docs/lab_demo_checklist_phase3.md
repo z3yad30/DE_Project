@@ -211,6 +211,57 @@ batch. Kaggle ingestion was not run in this audit because it would transmit
    Expect: the negative-demand check fails, the process exits `1`, and the
    log confirms that `dw_test` was dropped.
 
+## Running the SQL parts in pgAdmin
+
+The pgAdmin Query Tool runs SQL against the selected database; it is not a
+terminal inside the PostgreSQL container. In pgAdmin, select the `pipeline`
+server's `pipeline_db` database, open **Tools → Query Tool**, and confirm the
+connection shown above the editor is `pipeline_db`. Execute SQL with the
+toolbar's Execute button or F5.
+
+1. **Check warehouse tables and row counts.** Use the SQL from step 4: copy
+   only the SQL statements between the `<<'SQL'` and closing `SQL` markers
+   into Query Tool, then execute them. Do not include the `docker compose`
+   command, shell variable setup, `\dt` (a `psql` command), or the heredoc
+   markers. The first result compares raw, clean, and warehouse counts; the
+   second lists warehouse primary and foreign keys.
+2. **Create and display results from the analytical views.** Open each of
+   `sql/06_views_q1.sql`, `sql/07_views_q2.sql`, and `sql/08_views_q3.sql` in
+   VS Code, copy the file contents into Query Tool, and execute each script
+   while connected to `pipeline_db`. A `CREATE VIEW` message only confirms the
+   view was created; it does not display its rows. To see the results, run a
+   separate query, for example:
+
+   ```sql
+   SELECT *
+   FROM dw.v_q1_demand_by_temp_bin
+   ORDER BY temp_bin_c
+   LIMIT 20;
+   ```
+
+   Press F5 (or click Execute), then select the **Data Output** tab below the
+   editor to see the returned rows. Run these queries one at a time for the
+   other five views:
+
+   ```sql
+   SELECT * FROM dw.v_q1_demand_slope ORDER BY temp_bin_c LIMIT 20;
+   SELECT * FROM dw.v_q2_load_shape_by_year_season_hour
+   ORDER BY year, season, local_hour LIMIT 20;
+   SELECT * FROM dw.v_q2_midday_dip ORDER BY year, season LIMIT 20;
+   SELECT * FROM dw.v_q3_peak_by_hour_weekend_holiday
+   ORDER BY local_hour, is_weekend, is_holiday LIMIT 20;
+   SELECT * FROM dw.v_q3_city_temp_demand_corr
+   ORDER BY correlation_rank LIMIT 20;
+   ```
+3. **Run quality checks and failure demos from the project terminal.**
+   Query Tool cannot run the pre-load checks or demo scripts: those use the
+   project's Python pipeline. Also, `sql/quality_checks.sql` contains
+   `{schema}` placeholders that the Python runner replaces, so it is not
+   directly executable in pgAdmin. From the repository root, use the commands
+   in steps 3, 7, and 8 to run the pipeline and demos; use
+   `docker compose run --rm clean python scripts/run_quality.py` to run the
+   standalone post-load checks.
+
 ## Questions you will be asked
 
 1. **How is cleaning different from ingestion?** Ingestion skips identical
