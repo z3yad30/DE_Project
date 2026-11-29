@@ -1,6 +1,7 @@
 
 import os
 import csv
+import hashlib
 import sys
 import uuid
 import time
@@ -11,7 +12,6 @@ from extract import fetch_source
 from load_raw import (
     ensure_schema,
     already_loaded,
-    loaded_source_file,
     load_csv,
     record_run
 )
@@ -39,32 +39,52 @@ def count_csv_rows(csv_path):
         return sum(1 for row in reader)
 
 
-def discard_duplicate_download(new_path, sha256):
-    """Delete a freshly downloaded CSV whose content was already loaded.
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    The original file stays on disk, so no raw data is lost. This keeps
-    scheduled runs from piling up identical 29 MB files. If the original is
-    missing, the new copy is kept as the only raw copy.
-    """
-    original_name = loaded_source_file(sha256)
+
+def find_identical_file(new_path, sha256):
+    """Return the name of another CSV in the same folder with identical content."""
+    folder = os.path.dirname(new_path)
     new_name = os.path.basename(new_path)
-    if original_name is None or original_name == new_name:
-        return None
-    original_path = os.path.join(os.path.dirname(new_path), original_name)
-    if os.path.exists(original_path):
-        os.remove(new_path)
-        logger.info(
-            "Removed duplicate download %s (identical to %s)",
-            new_name,
-            original_name,
-        )
-        return original_name
-    logger.warning(
-        "Kept %s: original %s is no longer on disk",
-        new_name,
-        original_name,
-    )
+    new_size = os.path.getsize(new_path)
+    for name in sorted(os.listdir(folder)):
+        candidate = os.path.join(folder, name)
+        if (
+            name == new_name
+            or not name.lower().endswith(".csv")
+            or os.path.getsize(candidate) != new_size
+        ):
+            continue
+        if file_sha256(candidate) == sha256:
+            return name
     return None
+
+
+def discard_duplicate_download(new_path, sha256):
+    """Delete a freshly downloaded CSV that is byte-identical to one already kept.
+
+    Compares file content (SHA-256) with the other CSVs in the raw folder, not
+    the file name stored in the ingestion log, because that file may live in a
+    different folder or volume. The first copy always stays on disk, so no raw
+    data is lost and scheduled runs do not pile up identical 29 MB files.
+    Returns the name of the surviving copy, or None if this file is kept.
+    """
+    new_name = os.path.basename(new_path)
+    twin = find_identical_file(new_path, sha256)
+    if twin is None:
+        logger.info(
+            "Kept %s: no identical copy in this folder, so it is the raw copy",
+            new_name,
+        )
+        return None
+    os.remove(new_path)
+    logger.info("Removed duplicate download %s (identical to %s)", new_name, twin)
+    return twin
 
 
 def run_ingest(fetch):

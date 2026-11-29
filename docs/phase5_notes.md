@@ -11,7 +11,7 @@ Status: implemented in code. The stage logic was run against PostgreSQL 16 on a 
 | `scripts/stages.py` | One command per stage: `extract`, `ingest`, `clean`, `load`, `quality`. Exit code 0/1. |
 | `scripts/make_kestra_secrets.sh` | Turns the plain Kaggle/database values in `.env` into the base64 `SECRET_*` values Kestra's `secret()` reads. |
 | `sql/09_idempotency_counts.sql` | Counts, duplicate checks and a content fingerprint to compare before/after a re-run. |
-| `scripts/run_pipeline.py`, `scripts/ingest.py`, `scripts/load_raw.py` | `run_pipeline.py` now also creates the analytical views (they used to be run by hand); `ingest.py` was split into a reusable `run_ingest()` and deletes duplicate downloads; `load_raw.py` gained `loaded_source_file()`. |
+| `scripts/run_pipeline.py`, `scripts/ingest.py`, `scripts/load_raw.py` | `run_pipeline.py` now also creates the analytical views (they used to be run by hand); `ingest.py` was split into a reusable `run_ingest()` and deletes duplicate downloads; `load_raw.py` is unchanged apart from this (no new helper). |
 
 ## 2. The flow
 
@@ -30,7 +30,7 @@ extract -> ingest -> clean -> load_warehouse -> quality_checks -> success
 
 The checks in `load_warehouse` are a commit gate (bad data is never committed). The `quality_checks` task is an independent verification of the committed state and is the step the Kestra UI shows as the quality gate. Both use the same `sql/quality_checks.sql`.
 
-Every task runs inside `de-pipeline:latest` on the `pipeline_net` Docker network, with credentials from Kestra secrets, not from the flow file. The raw CSVs live in the Docker named volume `raw_files` shared by `extract` and `ingest` (look at them with `docker run --rm -v raw_files:/d alpine ls -l /d`); they are not in `./data/raw/` when the flow runs.
+Every task runs inside `de-pipeline:latest` on the `pipeline_net` Docker network, with credentials from Kestra secrets, not from the flow file. The image, runner and environment are repeated on each task because Kestra 2.0 has no `pluginDefaults`. The raw CSVs live in the Docker named volume `raw_files` shared by `extract` and `ingest` (look at them with `docker run --rm -v raw_files:/d alpine ls -l /d`); they are not in `./data/raw/` when the flow runs.
 
 Flow inputs: `inject_failure` (boolean, default `false`). When `true`, the `clean` task runs the existing pre-load failure demo (an injected negative `demand_mwh`) instead of the real stage, which gives a genuine failed task and halted downstream tasks for the demo.
 
@@ -42,7 +42,7 @@ Schedule: daily 06:00 Africa/Cairo. Because the flow is idempotent (section 3), 
 
 Goal: running the flow again on the same data must not create duplicate records. The pipeline combines three mechanisms, one per layer.
 
-1. **Raw layer: SHA-256 skip + append-only batches.** `extract` computes the SHA-256 of the downloaded CSV. `ingest` checks `raw_data.ingestion_log` for a `SUCCESS` row with the same hash. If one exists, nothing is loaded, the attempt is logged as `SKIPPED`, and the redundant download is deleted (the original file is kept). If the file is new (a new dataset version), its rows are **appended as a new batch** with its own `_batch_id`; older batches stay untouched for traceability, which is what the raw layer is for. So `raw_caiso_hourly` can legitimately hold several batches; it never holds the same batch twice.
+1. **Raw layer: SHA-256 skip + append-only batches.** `extract` computes the SHA-256 of the downloaded CSV. `ingest` checks `raw_data.ingestion_log` for a `SUCCESS` row with the same hash. If one exists, nothing is loaded, the attempt is logged as `SKIPPED`, and the redundant download is deleted if a byte-identical copy (same SHA-256) is already in the raw folder. If the file is new (a new dataset version), its rows are **appended as a new batch** with its own `_batch_id`; older batches stay untouched for traceability, which is what the raw layer is for. So `raw_caiso_hourly` can legitimately hold several batches; it never holds the same batch twice.
 2. **Staging and warehouse: full refresh from exactly one batch.** `clean` reads only the latest successful batch, and `load` does `TRUNCATE` + `INSERT` of staging and every `dw` table inside one transaction. The result depends only on that batch, not on how many times the flow ran.
 3. **Constraints as a backstop.** `dw` has primary keys on `datetime_id` (and `(datetime_id, city_id)`), a unique constraint on `datetime_utc`, and the quality checks test PK uniqueness after every load, so a duplicate would fail the run instead of silently landing.
 
@@ -81,7 +81,7 @@ These numbers come from generated test data. Re-measure on the real batch with `
 - **`TRUNCATE` locks readers.** A dashboard query issued while `load_warehouse` is running waits until the transaction commits (seconds), then sees the new data. It never sees a half-loaded warehouse.
 - **A failed `extract` is not recorded in `raw_data.ingestion_log`.** It is visible in the Kestra execution and its logs, not in the database.
 - **Flow files load at Kestra startup.** After editing `flows/caiso_pipeline.yaml`, run `docker compose up -d --force-recreate kestra` (or edit the flow in the UI).
-- **`kestra/kestra:latest`** is used by default. After the first successful run, pin the tag in `.env` as `KESTRA_IMAGE=kestra/kestra:<version>` so the project stays reproducible.
+- **`kestra/kestra:latest` is Kestra 2.0.** The flow was first written against 1.x docs and used `pluginDefaults`, which Kestra 2.0 removed entirely, so the flow was rejected at load. It now repeats the image, Docker runner and environment on every task. Because `latest` moves, pin the tag in `.env` once the flow runs (`KESTRA_IMAGE=kestra/kestra:<exact 2.0.x tag>`); otherwise a future release can break the project the same way.
 
 ## 6. What still has to be done on a machine with Docker
 
@@ -94,7 +94,7 @@ These numbers come from generated test data. Re-measure on the real batch with `
    - `{{ envs.* }}` names (should be the lowercase of `ENV_*`).
    - The Docker task runner joining the network named in `ENV_PIPELINE_NETWORK` and mounting the named volume `raw_files` (requires `volume-enabled: true`, which is set in the compose file).
    - Kestra's password rules for `KESTRA_ADMIN_PASSWORD`.
-   - The `concurrency` block and the `pluginDefaults` merge for `taskRunner` and `env` (if a task shows an empty env, move those defaults into each task).
+   - The `concurrency` block (documented as a valid flow property in 2.0, but its exact syntax was not re-verified; if the flow editor flags it, delete the three lines).
 7. Update the status line at the top of the README once steps 1–5 are done.
 
 ## 7. Verified without Docker

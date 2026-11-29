@@ -75,27 +75,6 @@ def already_loaded(sha256: str) -> bool:
         connection.close()
 
 
-def loaded_source_file(sha256: str):
-    """Return the file name of the successful load with this hash, if any."""
-    connection = connect()
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT source_file
-                FROM raw_data.ingestion_log
-                WHERE sha256 = %s AND status = 'SUCCESS'
-                ORDER BY finished_at DESC NULLS LAST
-                LIMIT 1
-                """,
-                (sha256,),
-            )
-            row = cursor.fetchone()
-            return row[0] if row else None
-    finally:
-        connection.close()
-
-
 def load_csv(csv_path: str, batch_id: str) -> int:
     path = Path(csv_path)
     with path.open("r", encoding="utf-8", newline="") as csv_file:

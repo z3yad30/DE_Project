@@ -464,7 +464,7 @@ caiso_hourly_20261116T204911Z.csv
 caiso_hourly_20261116T204955Z.csv
 ```
 
-On a skipped run the freshly downloaded duplicate is deleted again as long as the original file it matches is still in `data/raw/`, so scheduled runs do not pile up identical files; no database batch is appended. If the original is missing, the new copy is kept. Files from successful loads are never deleted automatically. A download interrupted before extraction did not leave a CSV in the tested failure; a failure after extraction may leave the already-extracted file.
+On a skipped run the freshly downloaded file is compared by content (SHA-256) with the other CSVs in the raw folder and deleted if an identical copy is already there; if none is, it is kept as the raw copy.
 
 Running `scripts/load_raw.py` directly bypasses the SHA-256 check and appends the contents again. In the isolated test, the table count was `98,968` before a manual load and `197,936` after loading the same CSV again. The manual loader uses the literal batch ID `manual-test` and does not add an `ingestion_log` record.
 
