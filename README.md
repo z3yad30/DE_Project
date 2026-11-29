@@ -1,8 +1,8 @@
 # California Electricity Demand and Weather Analytics
 
-This project downloads the CAISO hourly demand and population-weighted weather dataset from Kaggle, preserves the original CSV in `data/raw/`, and loads its source fields into a PostgreSQL raw layer with batch-level ingestion records. Phases 1–3 are complete; the data-quality deliverables listed as Phase 4 in the roadmap were implemented with Phase 3 to match the supplied Phase 3 brief. Phases 5–6 have not started.
+This project downloads the CAISO hourly demand and population-weighted weather dataset from Kaggle, preserves the original CSV in `data/raw/`, and loads its source fields into a PostgreSQL raw layer with batch-level ingestion records. Phases 1–3 are complete; the data-quality deliverables listed as Phase 4 in the roadmap were implemented with Phase 3 to match the supplied Phase 3 brief. Phase 5 (Kestra orchestration and idempotency) is implemented in code; see the status line below for what has and has not been verified. Phase 6 has not started.
 
-**Project status:** Phase 1 — Done; Phase 2 — Done (verified by running the ingestion and SQL proof/profile scripts); Phase 3 — Done (cleaning, star schema, all six SQL views, 19 pre-load checks, 34 post-load checks, and both failure demos verified on the existing 98,968-row batch; no fresh Kaggle download was performed during this verification); Phase 4 data quality — Done alongside Phase 3; Phases 5–6 — Not started.
+**Project status:** Phase 1 — Done; Phase 2 — Done (verified by running the ingestion and SQL proof/profile scripts); Phase 3 — Done (cleaning, star schema, all six SQL views, 19 pre-load checks, 34 post-load checks, and both failure demos verified on the existing 98,968-row batch; no fresh Kaggle download was performed during this verification); Phase 4 data quality — Done alongside Phase 3; Phase 5 — Implemented: the five stage commands, `docker-compose.yml` Kestra services and `flows/caiso_pipeline.yaml` exist, and the stage logic was run against PostgreSQL 16 on a synthetic 12,100-row CSV (idempotent re-run, changed-data run and failure halt all behaved as documented). The Kestra flow itself has not been executed yet and the Kestra UI screenshots have not been captured (see [docs/phase5_notes.md](docs/phase5_notes.md)); Phase 6 — Not started.
 
 ## Table of contents
 
@@ -99,6 +99,9 @@ Implemented Compose services:
 | `pgadmin` | `dpage/pgadmin4` | http://localhost:8080; started by `docker compose up -d`. |
 | `ingest` | Built from `scripts/Dockerfile` | On demand with `docker compose run --rm ingest`; enabled by the `ingest` profile. |
 | `clean` | Built from `scripts/Dockerfile` | On demand with `docker compose run --rm --build clean`; enabled by the `clean` profile. |
+| `pipeline-image` | Built from `scripts/Dockerfile` as `de-pipeline:latest` | Started by `docker compose up -d`; builds the image Kestra runs its tasks in, then exits successfully. |
+| `kestra_db` | `postgres:16` | Internal only; stores Kestra's own flows, executions and logs, separate from the analytical `postgres` service. |
+| `kestra` | `kestra/kestra` | http://localhost:8085 (`KESTRA_PORT`); started by `docker compose up -d` after `kestra_db`, `postgres` and `pipeline-image` are ready. Loads `flows/` at startup. |
 
 ## Prerequisites and Quick Start
 
@@ -148,6 +151,17 @@ docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
 
 The raw files and `.env` are git-ignored; do not commit them.
 
+### Run the whole pipeline with Kestra (Phase 5)
+
+If your `.env` predates Phase 5, copy the new `KESTRA_*` and `SECRET_*` lines from `.env.example` into it. Kestra reads Kaggle and database credentials through `secret()`, which needs base64 values; generate them from the plain values already in `.env`:
+
+```bash
+./scripts/make_kestra_secrets.sh
+docker compose up -d --build
+```
+
+Open http://localhost:8085, sign in with `KESTRA_ADMIN_EMAIL` / `KESTRA_ADMIN_PASSWORD`, open flow `de_project` / `caiso_pipeline`, and press **Execute**. The flow also runs by itself every day at 06:00 Africa/Cairo. Kestra reads `SECRET_*` only at startup, so run `docker compose up -d --force-recreate kestra` after changing them, and after editing a file in `flows/`. Details, the idempotency explanation and known limitations: [docs/phase5_notes.md](docs/phase5_notes.md).
+
 ## Command reference
 
 Run these commands from the repository root. They use the default Compose project name; for the isolated validation run, the same commands were prefixed with `docker compose -p readme_test`.
@@ -163,6 +177,8 @@ Run these commands from the repository root. They use the default Compose projec
 | `docker compose run --rm clean python scripts/demo_preload_fail.py --case negative_demand` | Injects a negative demand value into an in-memory clean-data copy and runs pre-load checks. | Demonstrate a pre-load rejection without writing the injected value. | `demand_mwh_positive` fails; the command returns `1`. |
 | `docker compose run --rm clean python scripts/demo_quality_fail.py --case negative_demand` | Copies the warehouse into `dw_test`, corrupts the copy, and runs post-load checks. | Demonstrate a post-load failure without modifying `dw`. | `demand_mwh_positive` fails, `dw_test` is dropped, and the command returns `1`. |
 | `docker compose run --rm clean python scripts/run_quality.py` | Runs the standalone SQL post-load checks against `dw`. | Recheck the warehouse without running cleaning. | One result line per check and a `DQ SUMMARY`; failures return `1`. |
+| `docker compose run --rm clean python scripts/stages.py <extract\|ingest\|clean\|load\|quality>` | Runs a single pipeline stage, exactly as the Kestra flow does. `extract` and `ingest` also need `-v ./data/raw:/data/raw` and the Kaggle variables, so use `docker compose run --rm ingest` for those two. | Debug one stage outside Kestra. | `STAGE START`, the stage's own log lines, then `STAGE OK` (exit 0) or `STAGE FAILED` with the error (exit 1). |
+| `docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/09_idempotency_counts.sql` | Prints table row counts, duplicate checks and a content fingerprint. | Run before and after a second pipeline run to prove idempotency. | Identical warehouse counts and zero duplicates both times; only `ingestion_log` gains one `SKIPPED` row. |
 | `docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/06_views_q1.sql` | Creates the two Q1 temperature-demand views. | Run the temperature-bin and demand-slope analysis after a warehouse load. | `CREATE VIEW` for each Q1 view; query `dw.v_q1_demand_by_temp_bin` and `dw.v_q1_demand_slope` to inspect results. |
 | `docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/07_views_q2.sql` | Creates the Q2 solar and load-shape views. | Run the solar and daily-load-shape analysis. | `CREATE VIEW` for each Q2 view. |
 | `docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/08_views_q3.sql` | Creates the Q3 calendar and city-temperature views. | Run the calendar-peak and city-correlation analysis. | `CREATE VIEW` for each Q3 view. |
@@ -208,9 +224,11 @@ DE_Project/
 │   ├── lab_demo_checklist_phase3.md
 │   ├── phase2_notes.md
 │   ├── phase2_profiling_details.md
-│   └── phase3_notes.md
+│   ├── phase3_notes.md
+│   └── phase5_notes.md
 ├── flows/
-│   └── .gitkeep
+│   ├── .gitkeep
+│   └── caiso_pipeline.yaml
 ├── scripts/
 │   ├── .gitkeep
 │   ├── Dockerfile
@@ -222,10 +240,12 @@ DE_Project/
 │   ├── ingest.py
 │   ├── load_raw.py
 │   ├── logging_config.py
+│   ├── make_kestra_secrets.sh
 │   ├── preload_checks.py
 │   ├── requirements.txt
 │   ├── run_pipeline.py
-│   └── run_quality.py
+│   ├── run_quality.py
+│   └── stages.py
 ├── sql/
 │   ├── .gitkeep
 │   ├── 01_raw_schema.sql
@@ -236,6 +256,7 @@ DE_Project/
 │   ├── 06_views_q1.sql
 │   ├── 07_views_q2.sql
 │   ├── 08_views_q3.sql
+│   ├── 09_idempotency_counts.sql
 │   └── quality_checks.sql
 ├── .dockerignore
 ├── .env.example
@@ -266,6 +287,7 @@ DE_Project/
 - [docs/lab_demo_checklist_phase3.md](docs/lab_demo_checklist_phase3.md) covers the clean pipeline, warehouse checks, Q1-Q3 views, and both failure demos; its commands produce terminal output and database results.
 - [docs/phase2_notes.md](docs/phase2_notes.md) summarizes the verified Phase 2 ingestion and profiling findings. Read it as documentation; it is not a command.
 - [docs/phase2_profiling_details.md](docs/phase2_profiling_details.md) contains the detailed profiling results behind the summary notes. Read it as documentation; the profiling SQL that generates result sets is `sql/03_profile_raw.sql`.
+- [docs/phase5_notes.md](docs/phase5_notes.md) documents the Kestra flow, the idempotency mechanism, how to run and demo it, and its known limitations.
 - [docs/phase3_notes.md](docs/phase3_notes.md) explains the warehouse design, cleaning decisions, and Q1-Q3 view joins, including the verified Q1 sample rows.
 - [DATA_QUALITY.md](DATA_QUALITY.md) documents the pre-load and post-load rules, thresholds, failure behavior, and transaction policy.
 
@@ -279,6 +301,7 @@ DE_Project/
 - [scripts/clean.py](scripts/clean.py) selects the latest `SUCCESS` batch that contains raw rows, cleans it into typed data, logs before/after statistics, and full-refreshes the clean staging table without taking transaction ownership.
 - [scripts/run_pipeline.py](scripts/run_pipeline.py) runs cleaning, pre-load checks, staging and warehouse loads, and post-load checks using one connection and transaction; it commits only when every stage passes.
 - [scripts/preload_checks.py](scripts/preload_checks.py), [scripts/run_quality.py](scripts/run_quality.py), and [scripts/dq_common.py](scripts/dq_common.py) provide the shared result format and the pre-load and post-load quality checks. The demo scripts exercise failures without modifying the real warehouse.
+- [scripts/stages.py](scripts/stages.py) runs one pipeline stage per call (`extract`, `ingest`, `clean`, `load`, `quality`); each Kestra task is one call, and a nonzero exit stops the flow. [scripts/make_kestra_secrets.sh](scripts/make_kestra_secrets.sh) writes the base64 `SECRET_*` values Kestra needs into `.env`.
 - [scripts/logging_config.py](scripts/logging_config.py) configures UTC-formatted stdout logging for the scripts; the other Python modules import it, so it has no separate run command.
 
 ### SQL files
@@ -290,7 +313,7 @@ DE_Project/
 - [sql/06_views_q1.sql](sql/06_views_q1.sql), [sql/07_views_q2.sql](sql/07_views_q2.sql), and [sql/08_views_q3.sql](sql/08_views_q3.sql) define the temperature, solar/load-shape, and calendar/city analysis views.
 - [sql/quality_checks.sql](sql/quality_checks.sql) contains the post-load warehouse checks called by `scripts/run_quality.py`.
 
-`flows/` currently contains only its placeholder file; no orchestration flow is implemented.
+[flows/caiso_pipeline.yaml](flows/caiso_pipeline.yaml) is the Kestra flow (extract → ingest → clean → load_warehouse → quality_checks, with a daily cron trigger). [sql/09_idempotency_counts.sql](sql/09_idempotency_counts.sql) prints the counts used to demonstrate idempotency.
 
 ## How ingestion works
 
@@ -441,7 +464,7 @@ caiso_hourly_20261116T204911Z.csv
 caiso_hourly_20261116T204955Z.csv
 ```
 
-The skipped run therefore leaves another timestamped raw CSV on disk, but does not append another database batch. Files are not automatically deleted. A download interrupted before extraction did not leave a CSV in the tested failure; a failure after extraction may leave the already-extracted file.
+On a skipped run the freshly downloaded duplicate is deleted again as long as the original file it matches is still in `data/raw/`, so scheduled runs do not pile up identical files; no database batch is appended. If the original is missing, the new copy is kept. Files from successful loads are never deleted automatically. A download interrupted before extraction did not leave a CSV in the tested failure; a failure after extraction may leave the already-extracted file.
 
 Running `scripts/load_raw.py` directly bypasses the SHA-256 check and appends the contents again. In the isolated test, the table count was `98,968` before a manual load and `197,936` after loading the same CSV again. The manual loader uses the literal batch ID `manual-test` and does not add an `ingestion_log` record.
 
@@ -452,7 +475,7 @@ TRUNCATE raw_data.raw_caiso_hourly;
 DELETE FROM raw_data.ingestion_log;
 ```
 
-These statements clear database rows only; they do not delete any CSV files in `data/raw/`. Full idempotency through upserts is planned for Phase 5; it is not implemented.
+These statements clear database rows only; they do not delete any CSV files in `data/raw/`. Re-running the pipeline is idempotent without upserts: ingestion skips a file whose SHA-256 was already loaded, and staging and `dw` are rebuilt with `TRUNCATE` plus `INSERT` from the latest successful batch. See [docs/phase5_notes.md](docs/phase5_notes.md).
 
 ## Data profiling
 
@@ -492,7 +515,7 @@ See the [Phase 2 notes](docs/phase2_notes.md) for the findings summary and [deta
 | 2 | Ingestion and raw storage | Done |
 | 3 | Cleaning, star schema, SQL views | Done; pipeline, all six views, 19 pre-load and 34 post-load checks, and pass/fail demos verified on the existing 98,968-row batch |
 | 4 | Data quality checks | Done; delivered alongside Phase 3 per the supplied Phase 3 brief |
-| 5 | Kestra orchestration, idempotency | Not started |
+| 5 | Kestra orchestration, idempotency | Implemented in code; stage logic tested locally on synthetic data; Kestra execution and UI screenshots still to be captured |
 | 6 | Dashboard, documentation, demo | Not started |
 
 ## Security

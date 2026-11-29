@@ -33,10 +33,22 @@ services:
     networks:
       - pipeline_net
 
+  # Builds the pipeline image (Python scripts + SQL) as part of `up -d` and exits.
+  # Kestra runs every pipeline task inside this image, so it must exist first.
+  pipeline-image:
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile
+    image: de-pipeline:latest
+    container_name: pipeline_image_build
+    command: ["python", "-c", "print('de-pipeline image is built')"]
+    restart: "no"
+
   ingest:
     build:
       context: .
       dockerfile: scripts/Dockerfile
+    image: de-pipeline:latest
     container_name: ingest
     # Keep ingestion out of the default `docker compose up` startup.
     profiles: ["ingest"]
@@ -60,6 +72,7 @@ services:
     build:
       context: .
       dockerfile: scripts/Dockerfile
+    image: de-pipeline:latest
     container_name: clean
     profiles: ["clean"]
     env_file: .env
@@ -74,9 +87,101 @@ services:
       - pipeline_net
     restart: "no"
 
+  # --- Phase 5: workflow orchestration (Kestra) ---------------------------
+
+  # Kestra's own metadata database (flows, executions, logs). It is separate
+  # from the analytical `postgres` service so pipeline data stays untouched.
+  kestra_db:
+    image: postgres:16
+    container_name: kestra_db
+    environment:
+      POSTGRES_DB: kestra
+      POSTGRES_USER: kestra
+      POSTGRES_PASSWORD: ${KESTRA_DB_PASSWORD}
+    volumes:
+      - kestra_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kestra -d kestra"]
+      interval: 5s
+      retries: 10
+    networks:
+      - pipeline_net
+
+  kestra:
+    image: ${KESTRA_IMAGE:-kestra/kestra:latest}
+    container_name: kestra
+    # Loads every flow in ./flows at startup (restart Kestra after editing a
+    # flow file; flows can also be edited directly in the UI).
+    command: server standalone --flow-path=/app/flows --worker-thread=16
+    # root is needed to use the Docker socket for the Docker task runner.
+    # This is acceptable for a local course project, not for production.
+    user: "root"
+    ports:
+      - "${KESTRA_PORT:-8085}:8080"
+    volumes:
+      - kestra_data:/app/storage
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/kestra-wd:/tmp/kestra-wd
+      - ./flows:/app/flows:ro
+    environment:
+      KESTRA_CONFIGURATION: |
+        datasources:
+          postgres:
+            url: jdbc:postgresql://kestra_db:5432/kestra
+            driverClassName: org.postgresql.Driver
+            username: kestra
+            password: "${KESTRA_DB_PASSWORD}"
+        kestra:
+          server:
+            basic-auth:
+              username: "${KESTRA_ADMIN_EMAIL}"
+              password: "${KESTRA_ADMIN_PASSWORD}"
+          repository:
+            type: postgres
+          storage:
+            type: local
+            local:
+              basePath: /app/storage
+          queue:
+            type: postgres
+          tasks:
+            tmp-dir:
+              path: /tmp/kestra-wd/tmp
+          url: http://localhost:${KESTRA_PORT:-8085}/
+          plugins:
+            configurations:
+              - type: io.kestra.plugin.scripts.runner.docker.Docker
+                values:
+                  volume-enabled: true
+      # Non-secret settings that flows read as {{ envs.<name> }}.
+      ENV_PIPELINE_NETWORK: ${PIPELINE_NETWORK:-pipeline_net}
+      ENV_POSTGRES_USER: ${POSTGRES_USER}
+      ENV_POSTGRES_DB: ${POSTGRES_DB}
+      ENV_KAGGLE_DATASET: ${KAGGLE_DATASET:-arimancy/caiso-hourly-demand-weather}
+      # Secrets (base64) that flows read as {{ secret('NAME') }}.
+      # Generate them from the plain values with scripts/make_kestra_secrets.sh.
+      SECRET_KAGGLE_USERNAME: ${SECRET_KAGGLE_USERNAME:-}
+      SECRET_KAGGLE_KEY: ${SECRET_KAGGLE_KEY:-}
+      SECRET_POSTGRES_PASSWORD: ${SECRET_POSTGRES_PASSWORD:-}
+    depends_on:
+      kestra_db:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      pipeline-image:
+        condition: service_completed_successfully
+    networks:
+      - pipeline_net
+    restart: unless-stopped
+
 volumes:
   pgdata:
   pgadmin_data:
+  kestra_db_data:
+  kestra_data:
 
 networks:
   pipeline_net:
+    # A fixed name lets Kestra's Docker task runner join this network.
+    # Override PIPELINE_NETWORK in .env if you run a second, isolated stack.
+    name: ${PIPELINE_NETWORK:-pipeline_net}

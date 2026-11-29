@@ -21,10 +21,34 @@ DW_TABLES = (
 )
 
 
+VIEW_FILES = (
+    "06_views_q1.sql",
+    "07_views_q2.sql",
+    "08_views_q3.sql",
+)
+
+
 def execute_sql_file(connection, filename: str) -> None:
     sql_path = SQL_DIR / filename
     with connection.cursor() as cursor:
         cursor.execute(sql_path.read_text(encoding="utf-8"))
+
+
+def load_warehouse(connection) -> None:
+    """Create/refresh the star schema and the analytical views.
+
+    Runs inside the caller's transaction; the caller commits or rolls back.
+    Views are (re)created here so every pipeline run leaves them in place.
+    """
+    logger.info("PIPELINE STAGE start=warehouse_schema")
+    execute_sql_file(connection, "04_schema_dw.sql")
+
+    logger.info("PIPELINE STAGE start=warehouse_load")
+    execute_sql_file(connection, "05_load_dw.sql")
+
+    logger.info("PIPELINE STAGE start=analytical_views")
+    for view_file in VIEW_FILES:
+        execute_sql_file(connection, view_file)
 
 
 def get_dw_counts(connection) -> str:
@@ -93,13 +117,8 @@ def run_pipeline() -> int:
         logger.info("PIPELINE STAGE start=%s", stage)
         load_staging(connection, dataframe)
 
-        stage = "warehouse_schema"
-        logger.info("PIPELINE STAGE start=%s", stage)
-        execute_sql_file(connection, "04_schema_dw.sql")
-
         stage = "warehouse_load"
-        logger.info("PIPELINE STAGE start=%s", stage)
-        execute_sql_file(connection, "05_load_dw.sql")
+        load_warehouse(connection)
 
         stage = "postload_checks"
         logger.info("PIPELINE STAGE start=%s", stage)

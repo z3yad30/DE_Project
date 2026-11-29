@@ -11,6 +11,7 @@ from extract import fetch_source
 from load_raw import (
     ensure_schema,
     already_loaded,
+    loaded_source_file,
     load_csv,
     record_run
 )
@@ -38,7 +39,36 @@ def count_csv_rows(csv_path):
         return sum(1 for row in reader)
 
 
-def main():
+def discard_duplicate_download(new_path, sha256):
+    """Delete a freshly downloaded CSV whose content was already loaded.
+
+    The original file stays on disk, so no raw data is lost. This keeps
+    scheduled runs from piling up identical 29 MB files. If the original is
+    missing, the new copy is kept as the only raw copy.
+    """
+    original_name = loaded_source_file(sha256)
+    new_name = os.path.basename(new_path)
+    if original_name is None or original_name == new_name:
+        return None
+    original_path = os.path.join(os.path.dirname(new_path), original_name)
+    if os.path.exists(original_path):
+        os.remove(new_path)
+        logger.info(
+            "Removed duplicate download %s (identical to %s)",
+            new_name,
+            original_name,
+        )
+        return original_name
+    logger.warning(
+        "Kept %s: original %s is no longer on disk",
+        new_name,
+        original_name,
+    )
+    return None
+
+
+def run_ingest(fetch):
+    """Run one ingestion attempt; `fetch` returns a SourceResult."""
     batch_id = uuid.uuid4().hex[:12]
     started_at = datetime.now(timezone.utc)
     start_time = time.time()
@@ -59,7 +89,7 @@ def main():
         ensure_schema()
 
         # 2. Download and save the raw dataset
-        result = fetch_source(RAW_DIR)
+        result = fetch()
 
         source_file = os.path.basename(result.path)
         sha256 = result.sha256
@@ -75,6 +105,15 @@ def main():
         if already_loaded(result.sha256):
             logger.info("SKIP: this exact file was already loaded")
             status = "SKIPPED"
+            try:
+                kept_name = discard_duplicate_download(
+                    result.path, result.sha256
+                )
+                if kept_name:
+                    # The log should point at a file that still exists.
+                    source_file = kept_name
+            except Exception:
+                logger.exception("Could not clean up duplicate download")
 
         else:
             # 5. Load the CSV into PostgreSQL
@@ -135,6 +174,11 @@ def main():
         )
 
     return exit_code
+
+
+def main():
+    """Download from Kaggle and ingest in one step (compose `ingest` service)."""
+    return run_ingest(lambda: fetch_source(RAW_DIR))
 
 
 if __name__ == "__main__":
