@@ -108,7 +108,7 @@ services:
       - pipeline_net
 
   kestra:
-    image: ${KESTRA_IMAGE:-kestra/kestra:latest}
+    image: ${KESTRA_IMAGE:-kestra/kestra@sha256:9b7c119da466df1547f58645466b7f4ac20ca97f412acc74adf9a5580be15f67}
     container_name: kestra
     # Loads every flow in ./flows at startup (restart Kestra after editing a
     # flow file; flows can also be edited directly in the UI).

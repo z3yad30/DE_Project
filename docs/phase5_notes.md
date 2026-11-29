@@ -1,6 +1,6 @@
 # Phase 5 – Workflow orchestration with Kestra
 
-Status: implemented in code. The stage logic was run against PostgreSQL 16 on a **synthetic** CSV (same 35 columns as the real dataset, 12,000–12,100 rows) and behaved as described below. **The Kestra flow itself has not been executed yet**, and no Kestra UI screenshots exist yet. Section 6 lists exactly what to run and capture, and which parts are most likely to need a small fix on first execution.
+Status: done. The flow `de_project` / `caiso_pipeline` has been executed on the real dataset (98,968 hourly rows): a fully green run (all 6 tasks succeeded), a run with `inject_failure = true` in which `clean` fails, `pipeline_failed` runs and `load_warehouse` / `quality_checks` are not executed, and re-runs on unchanged data that add only `SKIPPED` rows to `raw_data.ingestion_log` (section 3). Still to be captured: the Kestra **topology** screenshot and the log of the failed `clean` task (section 6).
 
 ## 1. What was built
 
@@ -48,7 +48,23 @@ Goal: running the flow again on the same data must not create duplicate records.
 
 Why not `UPSERT`? The source is a single complete file, not a stream of changes. Replacing the whole warehouse from one validated batch inside one transaction is simpler to reason about and cannot leave a mix of old and new rows. (Incremental loading would need `ON CONFLICT`; that is the natural bonus extension.)
 
-### Evidence (synthetic data, local PostgreSQL 16, stage commands run exactly as the flow runs them)
+### Evidence on the real dataset (98,968 rows, Kestra flow)
+
+Warehouse state measured with `sql/09_idempotency_counts.sql` after the Kestra runs of 2026-11-29. The re-runs on unchanged data added only `SKIPPED` rows to `raw_data.ingestion_log`.
+
+| Table | Rows |
+|---|---|
+| `raw_data.raw_caiso_hourly` | 98,968 |
+| `clean_data.stg_caiso_clean` | 98,968 |
+| `dw.dim_datetime` / `dw.fact_demand` / `dw.fact_weather_weighted` | 98,968 each |
+| `dw.dim_city` / `dw.dim_holiday` | 7 / 6 |
+| `dw.fact_city_temperature` | 692,776 (= 98,968 x 7 cities) |
+
+- Duplicate checks (`datetime_utc` in `dim_datetime`, `datetime_id` in `fact_demand`, `(datetime_id, city_id)` in `fact_city_temperature`): 0 duplicates each.
+- Content fingerprint: `SUM(dw.fact_demand.demand_mwh)` = 2,541,704,550 for the hours 2015-07-01 08:00 UTC to 2026-10-14 23:00 UTC.
+- `raw_data.ingestion_log` records every re-run as `SKIPPED` (`rows_fetched` 98,968, `rows_loaded` 0). After the SHA-256 content fix, the skipped runs of 2026-11-29 21:15 and 21:16 UTC point at the surviving file `caiso_hourly_20261129T190826Z.csv` instead of leaving a new 29 MB copy behind.
+
+### Earlier test on synthetic data (local PostgreSQL 16, stage commands run exactly as the flow runs them)
 
 Re-run on the **same** file (second full sequence):
 
@@ -65,7 +81,7 @@ The duplicate download was removed from the raw folder. Run on a **changed** fil
 
 Run on **bad** data (10% null `demand_reported_mwh`, limit 1%): `clean` failed with `DQ FAIL [demand_reported_mwh_null_share]: 10.033% NULL (1209 rows; maximum 1.000%)`, exit 1, the later stages did not run, and `dw` was unchanged (12,100 rows, same demand total).
 
-These numbers come from generated test data. Re-measure on the real batch with `sql/09_idempotency_counts.sql` before presenting.
+These numbers come from generated test data; the measurement on the real batch is in the section above.
 
 ## 4. Secrets and configuration
 
@@ -81,21 +97,13 @@ These numbers come from generated test data. Re-measure on the real batch with `
 - **`TRUNCATE` locks readers.** A dashboard query issued while `load_warehouse` is running waits until the transaction commits (seconds), then sees the new data. It never sees a half-loaded warehouse.
 - **A failed `extract` is not recorded in `raw_data.ingestion_log`.** It is visible in the Kestra execution and its logs, not in the database.
 - **Flow files load at Kestra startup.** After editing `flows/caiso_pipeline.yaml`, run `docker compose up -d --force-recreate kestra` (or edit the flow in the UI).
-- **`kestra/kestra:latest` is Kestra 2.0.** The flow was first written against 1.x docs and used `pluginDefaults`, which Kestra 2.0 removed entirely, so the flow was rejected at load. It now repeats the image, Docker runner and environment on every task. Because `latest` moves, pin the tag in `.env` once the flow runs (`KESTRA_IMAGE=kestra/kestra:<exact 2.0.x tag>`); otherwise a future release can break the project the same way.
+- **`kestra/kestra:latest` is Kestra 2.0.** The flow was first written against 1.x docs and used `pluginDefaults`, which Kestra 2.0 removed entirely, so the flow was rejected at load. It now repeats the image, Docker runner and environment on every task. Because `latest` moves, pin the image in `.env` now that the flow runs (`KESTRA_IMAGE=kestra/kestra@sha256:<digest>` or an exact tag; see `.env.example`); otherwise a future release can break the project the same way.
 
-## 6. What still has to be done on a machine with Docker
+## 6. What is left
 
-1. `cp .env.example .env`, fill in credentials, run `./scripts/make_kestra_secrets.sh`, then `docker compose up -d --build`. Confirm `docker compose ps` shows `kestra` running.
-2. Open http://localhost:8085, sign in, check that flow `caiso_pipeline` exists in namespace `de_project`.
-3. Execute it once on the real dataset. Capture: the **topology** view, the **Gantt/logs of a fully green run**, and `sql/09_idempotency_counts.sql` output.
-4. Execute it again unchanged and capture the second `09` output next to the first (identical warehouse counts, one extra `SKIPPED` log row).
-5. Execute with `inject_failure = true` and capture the failed `clean` task logs plus the skipped downstream tasks.
-6. Fix anything the first execution reveals. The pieces most likely to need a tweak, because they could not be run without Docker:
-   - `{{ envs.* }}` names (should be the lowercase of `ENV_*`).
-   - The Docker task runner joining the network named in `ENV_PIPELINE_NETWORK` and mounting the named volume `raw_files` (requires `volume-enabled: true`, which is set in the compose file).
-   - Kestra's password rules for `KESTRA_ADMIN_PASSWORD`.
-   - The `concurrency` block (documented as a valid flow property in 2.0, but its exact syntax was not re-verified; if the flow editor flags it, delete the three lines).
-7. Update the status line at the top of the README once steps 1–5 are done.
+1. Capture the Kestra **topology** view (Topology tab of the flow page) and the **log of the failed `clean` task** from a run with `inject_failure = true`. The green-run and failed-run Gantt traces are already captured.
+2. Pin the Kestra image in `.env` (see the last limitation in section 5).
+3. Optional: save the `sql/09_idempotency_counts.sql` output from before and after a re-run under `docs/evidence/`.
 
 ## 7. Verified without Docker
 

@@ -1,3 +1,6 @@
+# Windows download markers (browser downloads in Windows/WSL create these)
+*:Zone.Identifier
+
 # Secrets: never commit real credentials
 .env
 *.env

@@ -187,6 +187,6 @@ errors:
 triggers:
   - id: daily_refresh
     type: io.kestra.plugin.core.trigger.Schedule
-    description: Daily 06:00 Cairo time. Idempotent, so an unchanged dataset is a no-op reload.
+    description: Daily 06:00 Cairo time. Idempotent - an unchanged dataset is skipped at ingestion and the warehouse is rebuilt to identical counts.
     cron: "0 6 * * *"
     timezone: Africa/Cairo
