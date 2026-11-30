@@ -1,5 +1,3 @@
-<!-- Created as fallback for Basel Tamer Fathy; merge/replace if his PR lands. -->
-
 # Data warehouse entity relationships
 
 ```mermaid

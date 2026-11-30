@@ -97,15 +97,14 @@ These numbers come from generated test data; the measurement on the real batch i
 - **`TRUNCATE` locks readers.** A dashboard query issued while `load_warehouse` is running waits until the transaction commits (seconds), then sees the new data. It never sees a half-loaded warehouse.
 - **A failed `extract` is not recorded in `raw_data.ingestion_log`.** It is visible in the Kestra execution and its logs, not in the database.
 - **Flow files load at Kestra startup.** After editing `flows/caiso_pipeline.yaml`, run `docker compose up -d --force-recreate kestra` (or edit the flow in the UI).
-- **`kestra/kestra:latest` is Kestra 2.0.** The flow was first written against 1.x docs and used `pluginDefaults`, which Kestra 2.0 removed entirely, so the flow was rejected at load. It now repeats the image, Docker runner and environment on every task. Because `latest` moves, pin the image in `.env` now that the flow runs (`KESTRA_IMAGE=kestra/kestra@sha256:<digest>` or an exact tag; see `.env.example`); otherwise a future release can break the project the same way.
+- **Kestra 2.0 removed `pluginDefaults`.** The flow was first written against 1.x docs and used `pluginDefaults`, so Kestra rejected it at load. It now repeats the image, Docker runner and environment on every task. The Kestra image is pinned by digest in `docker-compose.yml` (override it with `KESTRA_IMAGE` in `.env`), so a new release cannot break the project the same way.
 
 ## 6. What is left
 
 1. Capture the Kestra **topology** view (Topology tab of the flow page) and the **log of the failed `clean` task** from a run with `inject_failure = true`. The green-run and failed-run Gantt traces are already captured.
-2. Pin the Kestra image in `.env` (see the last limitation in section 5).
-3. Optional: save the `sql/09_idempotency_counts.sql` output from before and after a re-run under `docs/evidence/`.
+2. Optional: save the `sql/09_idempotency_counts.sql` output from before and after a re-run under `docs/evidence/`.
 
-## 7. Verified without Docker
+## 7. Checks run before the first Kestra execution
 
 - Every stage command (`extract` with a faked Kaggle response, `ingest`, `clean`, `load`, `quality`) ran with exit code 0 against PostgreSQL 16; 34 post-load checks passed; the six views were created.
 - Idempotent re-run, changed-data run and bad-data failure behaved as in section 3.
