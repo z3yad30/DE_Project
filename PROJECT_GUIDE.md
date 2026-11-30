@@ -1,309 +1,356 @@
 # Project Guide
 
-## Purpose and status
+This guide explains how the project works, from the idea down to every file. Read the [README](README.md) first for the 5-minute version and the run commands. Use [OPERATIONS.md](OPERATIONS.md) when you need a specific command or a fix, and [docs/DEMO.md](docs/DEMO.md) when you present.
 
-This repository builds an analytics pipeline for California electricity
-demand and population-weighted weather. It downloads the CAISO hourly dataset
-from Kaggle, keeps the original CSV and raw database layer, cleans a selected
-batch into typed staging data, loads a PostgreSQL star schema, validates the
-result, and exposes SQL views for the project's three analytical questions.
+**Contents**
 
-The pipeline uses Docker Compose, PostgreSQL, Python, pandas, psycopg2, and
-SQL. `ingest` and `clean` are one-off Compose services; PostgreSQL and pgAdmin
-are the default long-running services. Phase 3 code and documentation are in
-place and were verified against the existing 98,968-row raw batch on
-2026-11-23. The cleaning pipeline, warehouse, six analytical views, both
-quality tiers, and intentional failure demos passed their expected outcomes.
-No new Kaggle download was performed during that verification. See
-[`docs/phase3_notes.md`](docs/phase3_notes.md) and the
-[`Phase 3 demo checklist`](docs/lab_demo_checklist_phase3.md) for details.
+1. [The project in one page](#1-the-project-in-one-page)
+2. [The dataset](#2-the-dataset)
+3. [Concepts used in this project](#3-concepts-used-in-this-project)
+4. [Architecture](#4-architecture)
+5. [Services](#5-services)
+6. [The pipeline stage by stage](#6-the-pipeline-stage-by-stage)
+7. [Data model and analytical views](#7-data-model-and-analytical-views)
+8. [Guided tour: run it and see what it does](#8-guided-tour-run-it-and-see-what-it-does)
+9. [How to read the output](#9-how-to-read-the-output)
+10. [Configuration](#10-configuration)
+11. [File inventory](#11-file-inventory)
 
-## Architecture at a glance
+## 1. The project in one page
+
+**Goal.** Show how California's hourly electricity demand relates to temperature, sunshine and the calendar, with a pipeline that is automated, validated and safe to re-run.
+
+**What it does.** Every run downloads the dataset from Kaggle, keeps the original file, loads it untouched into PostgreSQL, cleans it, checks it, rebuilds a star-schema warehouse and answers three analytical questions with SQL views. Kestra runs all of this in order and on a daily schedule. If any step fails, the later steps do not run and the warehouse keeps its last good data.
+
+**What you can do with it:**
+
+- Press **Execute** in Kestra and watch five stages run, then query the warehouse.
+- Run the flow again and see that nothing is duplicated.
+- Start a run with `inject_failure = true` and see a failure stop the pipeline.
+- Query the six analytical views for the three questions.
+
+**Technology.** Docker Compose, PostgreSQL 16, Python 3.11 (pandas, psycopg2, requests), SQL, Kestra 2.0.
+
+**Status.** Phases 1 to 5 are done, Phase 6 (dashboard, final documentation, demo) is not. The phase table is in the README.
+
+## 2. The dataset
+
+| | |
+|---|---|
+| Name | CAISO Hourly Demand + Population-Weighted Weather |
+| Source | https://www.kaggle.com/datasets/arimancy/caiso-hourly-demand-weather |
+| Publisher / license | Arimancy LLC / CC BY 4.0 |
+| Size | 98,968 rows x 35 columns (one row per hour) |
+| Period | July 2015 to October 2026 |
+| Demand | EIA-930 hourly grid data (cleaned by Catalyst Cooperative / PUDL) plus a short recent tail from the EIA API. CAISO covers roughly 80% of California load. |
+| Weather | ERA5 reanalysis (via Open-Meteo) at 7 cities (Los Angeles, Riverside, San Diego, San Francisco, San Jose, Sacramento, Fresno), combined with Census population weights. |
+
+The 35 source columns are listed in `sql/01_raw_schema.sql`. What the data looks like (missing values, time conventions, ranges) is in [docs/phase2_profiling_details.md](docs/phase2_profiling_details.md).
+
+**Analytical questions** (the README lists them in full):
+
+- **Q1** temperature and demand, and where demand starts to rise fast.
+- **Q2** the midday demand dip by season and year, and its link to sun and cloud.
+- **Q3** hour, weekend and holiday effects on peak demand, and which city's temperature explains demand best.
+
+## 3. Concepts used in this project
+
+| Term | Meaning here |
+|---|---|
+| **Image** | A packaged template for a container. `de-pipeline:latest` holds Python, the pipeline scripts and the SQL files. |
+| **Container** | A running instance of an image, isolated from your machine. |
+| **Dockerfile** | The recipe for building an image (`scripts/Dockerfile`). |
+| **Docker Compose** | The tool that starts all the containers from `docker-compose.yml`. |
+| **Service** | One named container definition in the Compose file, such as `postgres` or `kestra`. |
+| **Profile** | An optional service group. `ingest` and `clean` have profiles, so `docker compose up -d` does not start them; you run them on demand. |
+| **Network** | A private network (`pipeline_net`). Containers reach each other by service name, so the database is `postgres`, not `localhost`. |
+| **Named volume** | Docker-managed storage that survives `down`, for example `pgdata`. `down -v` deletes it. |
+| **Bind mount** | A host folder shared with a container, for example `./data/raw` to `/data/raw`. |
+| **Healthcheck** | A repeated readiness test. `postgres` uses `pg_isready`; services that depend on it wait until it passes. |
+| **Flow, task, execution** | In Kestra, a flow is the pipeline definition (YAML), a task is one step, an execution is one run of the flow. |
+| **Trigger, input** | A trigger starts a flow (here a daily cron). An input is a parameter you choose when you start it (`inject_failure`). |
+| **Schema** | A namespace inside a PostgreSQL database: `raw_data`, `clean_data`, `dw`. |
+| **Star schema** | Fact tables (measurements) around dimension tables (descriptions such as time or city). |
+| **Grain** | What one row of a table represents, for example "one hour" or "one hour in one city". |
+| **Batch** | The rows loaded from one downloaded file, tagged with a `_batch_id`. |
+| **Transaction** | A group of database changes that is committed together or rolled back together. |
+| **Idempotent** | Running the pipeline again on the same data gives the same result and no duplicates. |
+
+## 4. Architecture
 
 ```text
-Kaggle dataset
-    |
-    v
-scripts/extract.py -- download ZIP, extract unchanged CSV, hash it
-    |
-    v
-data/raw/caiso_hourly_<UTC timestamp>.csv
-    |
-    v
-scripts/ingest.py --> scripts/load_raw.py --> raw_data schema
-                                               |-- raw_caiso_hourly (TEXT source values)
-                                               `-- ingestion_log (batch/run metadata)
-    |
-    v
-scripts/run_pipeline.py
-    |-- scripts/clean.py --> clean_data.stg_caiso_clean
-    |-- scripts/preload_checks.py
-    |-- sql/04_schema_dw.sql + sql/05_load_dw.sql --> dw star schema
-    `-- scripts/run_quality.py --> sql/quality_checks.sql
-             |
-             `-- commit only if every stage passes; otherwise rollback
-    |
-    v
-sql/06_views_q1.sql + sql/07_views_q2.sql + sql/08_views_q3.sql
+Kaggle ZIP
+   |  extract         original CSV, untouched, with a SHA-256 fingerprint
+   v
+raw files  --------->  ingest   -> raw_data.raw_caiso_hourly   (35 columns as text + batch metadata)
+                                   raw_data.ingestion_log      (one row per attempt)
+   |
+   |  clean           typed data + 19 pre-load checks
+   v
+clean_data.stg_caiso_clean        (one row per UTC hour)
+   |
+   |  load_warehouse  star schema + 6 views + 34 post-load checks, one transaction
+   v
+dw.*                              (dim_datetime, dim_city, dim_holiday, 3 fact tables, 6 views)
+   |
+   |  quality_checks  the same 34 checks again on the committed data
+   v
+success
 ```
 
-The raw layer is append-only from the normal ingestion path. Cleaning selects
-the latest successful batch that contains raw rows, does not mutate the raw
-table, and rebuilds clean staging and the warehouse in a single transaction.
-Ingestion's SHA-256 duplicate-file skip and cleaning's full refresh are
-different behaviors.
+Kestra runs these five stages as tasks of one flow. Each task starts a container from `de-pipeline:latest` and runs one command: `python scripts/stages.py <stage>`. A stage exits `0` on success and `1` on failure, and Kestra does not start any task after a failed one.
 
-## Compose services
+**Design decisions**
 
-| Service | Role | Lifecycle and connections |
+- **Layers.** Raw data is stored untouched, so any later problem can be traced back to the original. Cleaning and modeling happen in separate schemas and never modify the raw rows.
+- **Two quality tiers.** Python checks catch bad data before anything is written; SQL checks verify keys, relationships and counts after the load.
+- **Commit gate.** The warehouse is rebuilt and checked inside one transaction. Bad data is never committed.
+- **Full refresh, not upsert.** The source is one complete file, so the warehouse is rebuilt from one batch each time. That is simple to reason about and cannot leave a mix of old and new rows.
+
+**Two ways to run it**
+
+| | Kestra flow | Command line |
 |---|---|---|
-| `postgres` | PostgreSQL 16 database for raw, clean, and warehouse schemas. | Starts with `docker compose up -d`, persists database files in the `pgdata` named volume, exposes host port 5432, and has a `pg_isready` health check. |
-| `pgadmin` | Browser-based database administration interface. | Starts after PostgreSQL is healthy, exposes host port 8080, and persists state in `pgadmin_data`. Connect to the database using host `postgres` from inside the Compose network. |
-| `ingest` | Downloads the configured Kaggle dataset and loads a new CSV batch. | Profiled one-off job; run with `docker compose run --rm ingest`. It uses `.env`, connects to PostgreSQL by service name, and bind-mounts host `data/raw/` to `/data/raw`. |
-| `clean` | Runs cleaning, pre-load checks, staging and warehouse loads, then post-load checks. | Profiled one-off job; run with `docker compose run --rm --build clean` initially or `docker compose run --rm clean` after building. It uses the same Dockerfile and reaches PostgreSQL at `postgres:5432`. |
+| Start | Kestra UI at http://localhost:8085, or the daily trigger | `docker compose run --rm ingest`, then `docker compose run --rm --build clean` |
+| Stages | `extract`, `ingest`, `clean`, `load_warehouse`, `quality_checks` as five tasks | `ingest` service does extract + ingest; `clean` service does clean, load and checks in one run |
+| Transactions | `clean` commits staging, `load_warehouse` commits `dw`, separately | One transaction for staging, `dw` and checks |
+| Raw CSVs | Docker volume `raw_files` | Host folder `./data/raw/` |
 
-`docker compose up -d` starts only the database and pgAdmin. Both pipeline
-services are intentionally profiled and are not continuously running.
-`scripts/Dockerfile` defaults to ingestion for the `ingest` service;
-`docker-compose.yml` overrides the `clean` service command to run
-`scripts/run_pipeline.py`.
+The Kestra flow is the main way to run the project. The command line is for debugging and for the earlier phases' demos.
 
-## Service flows
+## 5. Services
 
-### Ingestion: source to raw
+`docker compose up -d` starts everything in the first table. The second table is run on demand. All services share the network `pipeline_net`.
 
-1. `scripts/ingest.py` generates a batch ID and start timestamp, then calls
-   `load_raw.ensure_schema()` to execute `sql/01_raw_schema.sql`.
-2. `scripts/extract.py:fetch_source()` reads Kaggle settings from the
-   environment, downloads a ZIP with retries for transient connection,
-   timeout, and server failures, requires exactly one CSV, and writes the
-   extracted source file unchanged to the configured raw directory. It returns
-   the HTTP status, SHA-256 digest, and file size.
-3. `ingest.py` counts data rows (excluding the CSV header). It calls
-   `load_raw.already_loaded()` to skip a digest that already has a successful
-   ingestion-log record.
-4. For a new file, `load_raw.load_csv()` checks that the CSV header exactly
-   matches the raw table's source columns. It stages the CSV through a
-   PostgreSQL temporary table using `COPY`, then appends the values as `TEXT`
-   to `raw_data.raw_caiso_hourly`, adding `_batch_id` and `_source_file`.
-5. Ingestion compares fetched and inserted row counts. It records
-   `SUCCESS`, `SKIPPED`, or `FAILED` plus available metadata in
-   `raw_data.ingestion_log`, and prints a summary. Failed attempts return a
-   nonzero exit code.
-
-**Flow files:** `docker-compose.yml` -> `scripts/ingest.py` ->
-`scripts/extract.py` -> `data/raw/*.csv` -> `scripts/load_raw.py` ->
-`sql/01_raw_schema.sql` / `raw_data.*`.
-
-### Cleaning and warehouse load: raw to analytics
-
-1. `scripts/run_pipeline.py` opens one PostgreSQL connection. It calls
-   `clean.clean_batch()` to choose the most recent `SUCCESS` batch with raw
-   rows and read only that batch.
-2. `clean.clean_dataframe()` trims text, turns empty strings into missing
-   values, parses timestamps/numbers/integers/booleans, and checks local-time
-   consistency. `clean.handle_duplicates()` removes exact duplicates and
-   rejects conflicting rows at a UTC timestamp. Existing NULLs are preserved;
-   they are subject to documented thresholds rather than invented
-   replacement values.
-3. `preload_checks.run_preload_checks()` checks required staging columns and
-   dtypes, raw-to-clean row counts, timestamp key validity, demand validity,
-   null shares, and field ranges. A failure prevents staging and warehouse
-   writes.
-4. `clean.load_staging()` fully replaces `clean_data.stg_caiso_clean` with the
-   typed batch. It leaves commit/rollback to the pipeline caller.
-5. The runner executes `sql/04_schema_dw.sql` and `sql/05_load_dw.sql`.
-   The latter truncates and deterministically rebuilds the dimensions before
-   inserting their facts.
-6. `run_quality.run_quality()` executes `sql/quality_checks.sql`. If a
-   post-load check fails, the runner logs the stage and error, rolls back the
-   transaction, and returns exit code 1. It commits only after every check
-   passes.
-
-**Flow files:** `docker-compose.yml` -> `scripts/run_pipeline.py` ->
-`scripts/clean.py` -> `scripts/preload_checks.py` -> staging ->
-`sql/04_schema_dw.sql` -> `sql/05_load_dw.sql` ->
-`scripts/run_quality.py` -> `sql/quality_checks.sql`.
-
-### Analysis flow: warehouse to project questions
-
-The three view scripts are applied after the warehouse pipeline succeeds.
-They create six views in schema `dw`:
-
-| Question | SQL file and views | Main join/grain |
+| Service (container) | Role | Details |
 |---|---|---|
-| Q1: demand by temperature and the temperature interval where demand rises. | `sql/06_views_q1.sql`: `dw.v_q1_demand_by_temp_bin`, `dw.v_q1_demand_slope`. | Demand and weighted weather join by `datetime_id`; measurements are hourly. Temperature is grouped into 2°C bins. |
-| Q2: seasonal daily load shape, solar/cloud measures, and midday dip. | `sql/07_views_q2.sql`: `dw.v_q2_load_shape_by_year_season_hour`, `dw.v_q2_midday_dip`. | Demand and weighted weather join by `datetime_id`; `dim_datetime` supplies local hour, year, and meteorological season. |
-| Q3: calendar peak demand and which city temperature correlates most with demand. | `sql/08_views_q3.sql`: `dw.v_q3_peak_by_hour_weekend_holiday`, `dw.v_q3_city_temp_demand_corr`. | Demand joins to datetime and holiday dimensions for calendar grouping; city temperatures join to city names and demand by the shared datetime key. |
+| `postgres` (`pg_db`) | Analytical database: `raw_data`, `clean_data`, `dw` | PostgreSQL 16, host port 5432, data in volume `pgdata`, healthcheck `pg_isready`. |
+| `pgadmin` (`pg_admin`) | Web UI for the database | http://localhost:8080, starts after `postgres` is healthy, state in `pgadmin_data`. Register the server with host `postgres`. |
+| `pipeline-image` (`pipeline_image_build`) | Builds `de-pipeline:latest` and exits | Kestra runs every task in this image, so it must exist first. It exits with code 0 on purpose; do not be surprised that it is not "running". |
+| `kestra_db` | Kestra's own metadata database | PostgreSQL 16, internal only, data in `kestra_db_data`. Separate from `postgres`, so pipeline data is untouched. |
+| `kestra` | Orchestrator: UI, scheduler, runner | http://localhost:8085 (`KESTRA_PORT`). Starts after `kestra_db`, `postgres` and `pipeline-image`. Loads `flows/` at startup (read-only mount). Image pinned by digest. |
 
-The definitions, exact JOIN justifications, and sample results are in
-[`docs/phase3_notes.md`](docs/phase3_notes.md). The entity relationships are
-described in [`docs/er_diagram.md`](docs/er_diagram.md), with a rendered image
-at [`docs/er_diagram.png`](docs/er_diagram.png).
+| On-demand service | Run with | Role |
+|---|---|---|
+| `ingest` | `docker compose run --rm ingest` | Extract + ingest from the command line; mounts `./data/raw` to `/data/raw`. |
+| `clean` | `docker compose run --rm --build clean` | Runs `scripts/run_pipeline.py`: clean, pre-load checks, staging, warehouse, views, post-load checks. Also used to run any script, for example `docker compose run --rm clean python scripts/run_quality.py`. |
 
-## Data schemas and grain
+**How Kestra starts task containers.** The `kestra` container mounts the host's Docker socket and runs as root, so its Docker task runner can start a new container per task, attached to `pipeline_net` and sharing the volume `raw_files` (created automatically on the first run). This is acceptable for a local course project and not for production.
 
-| PostgreSQL schema/table | Purpose and row grain |
+**Other volumes:** `kestra_data` (Kestra's storage); `/tmp/kestra-wd` (Kestra's temporary working directory, a host folder).
+
+## 6. The pipeline stage by stage
+
+### extract
+
+`scripts/extract.py`, started by `stages.py extract`.
+
+- Downloads the dataset ZIP from Kaggle with your credentials. Connection errors, timeouts and HTTP 5xx are retried up to `MAX_RETRIES` times with waits of 2, 4, ... seconds. HTTP 401, 403 and 404 fail at once with a readable message.
+- Requires exactly one CSV in the ZIP and writes it unchanged to `caiso_hourly_<UTC timestamp>.csv`.
+- Calculates its SHA-256 (a fingerprint of the content) and size, and writes a small manifest `_latest_extract.json` so the next stage knows which file to load.
+- Kestra retries this task once after one minute.
+
+### ingest
+
+`scripts/ingest.py` and `scripts/load_raw.py`, started by `stages.py ingest`.
+
+1. Creates a 12-character batch ID and makes sure `raw_data` exists (`sql/01_raw_schema.sql`).
+2. Counts the CSV rows (without the header). An empty file fails the run.
+3. Looks in `raw_data.ingestion_log` for a `SUCCESS` row with the same SHA-256. If there is one, nothing is loaded: the attempt is logged as `SKIPPED`, and the redundant download is deleted if an identical copy is already in the raw folder.
+4. Otherwise it checks that the CSV header matches the raw table, copies the rows into a temporary table with PostgreSQL `COPY`, and appends them to `raw_data.raw_caiso_hourly` with three extra columns: `_batch_id` (which run), `_source_file` (which file), `_ingested_at` (when).
+5. Compares rows fetched with rows loaded (a mismatch fails the run) and always tries to write a row to `raw_data.ingestion_log` (`SUCCESS`, `SKIPPED` or `FAILED`, with HTTP status, counts, SHA-256 and error text).
+
+All 35 source columns are stored as `TEXT` on purpose: the raw layer must not reinterpret anything.
+
+### clean
+
+`scripts/clean.py` and `scripts/preload_checks.py`, started by `stages.py clean`.
+
+1. Picks the latest `SUCCESS` batch that actually has raw rows and reads only that batch. The raw table is never modified.
+2. Cleans it: trims text, turns empty strings into NULL, parses timestamps, numbers, integers and booleans, converts the local timestamp to `America/Los_Angeles` time and checks it against the source's local hour. Exact duplicate rows are removed; a repeated UTC timestamp with different content is rejected. Existing NULLs are kept, never invented away.
+3. Runs the 19 pre-load checks (columns, types, row counts, timestamp key, demand, null shares, value ranges). If one fails, nothing is written.
+4. Replaces `clean_data.stg_caiso_clean` with the typed batch and commits.
+
+Invalid values are rejected, not repaired. The cleaning decisions and their counts are in [docs/phase3_notes.md](docs/phase3_notes.md#2-cleaning).
+
+### load_warehouse
+
+`scripts/run_pipeline.py`, `sql/04_schema_dw.sql`, `sql/05_load_dw.sql`, `sql/06` to `08`, started by `stages.py load`.
+
+In **one transaction** it creates the warehouse tables if needed, empties them (`TRUNCATE`), reloads the dimensions and then the facts from staging, recreates the six analytical views, and runs the 34 post-load SQL checks. It commits only if every check passes. Otherwise it rolls back and `dw` keeps its previous contents.
+
+### quality_checks
+
+`scripts/run_quality.py` with `sql/quality_checks.sql`, started by `stages.py quality`. Re-runs the same 34 checks against what is actually committed. The checks inside `load_warehouse` are the gate; this task is an independent verification and the visible quality step in the Kestra UI. The rules and thresholds are in [DATA_QUALITY.md](DATA_QUALITY.md).
+
+### Failure handling
+
+- A failed stage exits with code 1 and prints `STAGE FAILED` with the error.
+- Kestra skips every later task and runs the `pipeline_failed` error handler, which logs the failed execution.
+- Only `clean` and `load_warehouse` write analytical data, and both roll back on failure, so `raw_data` may hold a new batch but `clean_data` and `dw` never hold half-loaded data.
+- The flow input `inject_failure = true` makes the `clean` task run the pre-load failure demo (an injected negative demand), which gives a real failed task for demonstrations.
+
+### Why re-running is safe (idempotency)
+
+Three mechanisms, one per layer: the raw layer skips a file whose SHA-256 was already loaded, staging and `dw` are rebuilt from exactly one batch, and primary keys plus the post-load checks would fail the run if a duplicate ever appeared. The full explanation, the limits and the measured evidence are in [docs/phase5_notes.md](docs/phase5_notes.md#3-idempotency-mechanism).
+
+## 7. Data model and analytical views
+
+| Schema.table | One row is... |
 |---|---|
-| `raw_data.raw_caiso_hourly` | Original 35 source columns stored as `TEXT`, plus batch, file, and ingestion metadata; one row per source CSV record per loaded batch. |
-| `raw_data.ingestion_log` | One row per recorded ingestion attempt, including status, row counts, file digest, and error detail. |
-| `clean_data.stg_caiso_clean` | Typed, full-refresh staging; one row per UTC hour, keyed by `datetime_utc`. |
-| `dw.dim_datetime` | One row per unique UTC hour; local date/time attributes, season, calendar flags, and a holiday reference. |
-| `dw.dim_holiday` | One row per distinct combination of the four source holiday flags. |
-| `dw.dim_city` | Seven modeled cities, one row per city. |
-| `dw.fact_demand` | One row per datetime with demand and demand provenance fields. |
-| `dw.fact_weather_weighted` | One row per datetime with population-weighted weather and degree-hour/day measures. |
-| `dw.fact_city_temperature` | One row per datetime and city; seven records per clean hour. |
+| `raw_data.raw_caiso_hourly` | one source CSV record in one loaded batch (35 text columns + metadata) |
+| `raw_data.ingestion_log` | one ingestion attempt (status, counts, SHA-256, error) |
+| `clean_data.stg_caiso_clean` | one UTC hour, typed, key `datetime_utc` |
+| `dw.dim_datetime` | one UTC hour with local time, year, month, season, hour, weekday and holiday reference |
+| `dw.dim_holiday` | one distinct combination of the four holiday flags |
+| `dw.dim_city` | one of the seven cities |
+| `dw.fact_demand` | one hour: demand and where it came from |
+| `dw.fact_weather_weighted` | one hour: population-weighted weather and heating/cooling measures |
+| `dw.fact_city_temperature` | one hour in one city: temperature (seven rows per hour) |
 
-Primary keys, foreign keys, uniqueness, checks, indexes, season semantics, and
-refresh order are defined in `sql/04_schema_dw.sql` and `sql/05_load_dw.sql`.
-The assignment scope and validation boundaries are summarized in
-[`docs/phase3_notes.md`](docs/phase3_notes.md).
+Keys, constraints and indexes are in `sql/04_schema_dw.sql`; the reasons for the design are in [docs/phase3_notes.md](docs/phase3_notes.md#3-warehouse-design) and the diagram is in [docs/er_diagram.md](docs/er_diagram.md) ([PNG](docs/er_diagram.png)).
 
-## Quality and failure behavior
+| Question | File | Views | Idea |
+|---|---|---|---|
+| Q1 | `sql/06_views_q1.sql` | `dw.v_q1_demand_by_temp_bin`, `dw.v_q1_demand_slope` | Average demand per 2 degC temperature bin, and the change from the previous bin. |
+| Q2 | `sql/07_views_q2.sql` | `dw.v_q2_load_shape_by_year_season_hour`, `dw.v_q2_midday_dip` | Hourly load shape by year and season, and the evening-ramp minus midday demand difference. |
+| Q3 | `sql/08_views_q3.sql` | `dw.v_q3_peak_by_hour_weekend_holiday`, `dw.v_q3_city_temp_demand_corr` | Peak demand by hour, weekend and holiday; correlation of each city's temperature with demand, ranked. |
 
-The Python pre-load tier is implemented in `scripts/preload_checks.py`; the
-SQL post-load tier is `sql/quality_checks.sql`, executed through
-`scripts/run_quality.py`. Results share `CheckResult`, `DataQualityError`, and
-`log_results()` from `scripts/dq_common.py`. Full rule names, thresholds,
-failure behavior, and transaction policy are in [`DATA_QUALITY.md`](DATA_QUALITY.md).
+The joins and sample results are in [docs/phase3_notes.md](docs/phase3_notes.md#4-analytical-views).
 
-The pass demo is captured in [`docs/evidence/quality_pass.txt`](docs/evidence/quality_pass.txt).
-The post-load negative-value, duplicate-key, orphan-FK, and null-spike cases
-are captured in the four `docs/evidence/quality_fail_*.txt` files and run via
-`scripts/demo_quality_fail.py`. `scripts/demo_preload_fail.py` demonstrates
-pre-load rejection using only an in-memory copy. See the Phase 3 checklist for
-the exact commands and expected behavior. Captured quality evidence uses an
-isolated small fixture; do not describe it as a captured full-dataset run.
+## 8. Guided tour: run it and see what it does
 
-## Getting started
+After the README's [Run it](README.md#run-it) steps have finished:
 
-Requirements: Docker with Compose v2, Git, and Kaggle credentials only when
-downloading a new dataset. Keep credentials in the local, ignored `.env`.
-`data/raw/` is runtime output and is not committed.
+1. **Check the stack.** `docker compose ps` should show `pg_db` healthy, plus `pg_admin`, `kestra_db` and `kestra` running. `docker compose ps -a` also lists `pipeline_image_build` as `Exited (0)`, which is expected.
+2. **Run the flow.** In Kestra open flow `caiso_pipeline`, press **Execute**, and open the **Gantt** tab. Five tasks turn green (about a minute on a warm machine; `extract` depends on Kaggle speed) and the `success` task logs the end. Open any task's **Logs** to read its output (see [How to read the output](#9-how-to-read-the-output)).
+3. **Look at the data.** Load `.env` into your shell (see [OPERATIONS.md](OPERATIONS.md#1-before-you-start)), then run `sql/10_inspect_warehouse.sql` for raw, clean and warehouse row counts and the key list, and `sql/09_idempotency_counts.sql` for the duplicate checks and fingerprint.
+4. **Query the answers.** `SELECT * FROM dw.v_q3_city_temp_demand_corr ORDER BY correlation_rank;` ranks the cities. The other five views are listed in section 7.
+5. **Run the flow again.** Counts and fingerprint do not change; `raw_data.ingestion_log` gets one more `SKIPPED` row.
+6. **Break it on purpose.** Execute with `inject_failure` switched on. `clean` fails (red), `pipeline_failed` runs, and `load_warehouse` and `quality_checks` never start. The warehouse still has its previous data.
 
-```sh
-cp .env.example .env
-# Set the local database and Kaggle values in .env; never commit that file.
-docker compose up -d
-docker compose ps
-docker compose run --rm ingest
-docker compose run --rm --build clean
-```
+## 9. How to read the output
 
-If a successful raw batch is already present in the database, skip ingestion
-and run only the clean service. Apply the analytical views after the clean
-pipeline passes:
+**Docker Compose**
 
-```sh
-set -a
-. ./.env
-set +a
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 \
-  -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/06_views_q1.sql
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 \
-  -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/07_views_q2.sql
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 \
-  -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/08_views_q3.sql
-```
+| You see | Meaning |
+|---|---|
+| `pipeline_image_build` is `Exited (0)` | Normal. It only builds the image and stops. |
+| `ingest` or `clean` not listed in `docker compose ps` | Normal. They are on-demand and disappear after `run --rm`. |
+| `postgres` is `starting`, then `healthy` | The healthcheck has not passed yet. Dependent services wait for it. |
 
-Use the [README command reference](README.md#command-reference) and
-[`docs/lab_demo_checklist_phase3.md`](docs/lab_demo_checklist_phase3.md) for
-more queries, demonstrations, and troubleshooting. `docker compose down -v`
-deletes named database volumes; use it only when their data may be discarded.
+**Ingestion** (`ingest` service or the Kestra `ingest` task)
 
-## File-by-file inventory
+| Line | Meaning |
+|---|---|
+| `START batch=<id>` | A run began; the ID tags its rows. |
+| `Records fetched: N` | Data rows in the CSV, header excluded. |
+| `SKIP: this exact file was already loaded` | A `SUCCESS` log row has the same SHA-256, so nothing is loaded. |
+| `Records loaded into raw_data.raw_caiso_hourly: N` | Rows appended by this run. |
+| `SUMMARY batch=... status=... http=... fetched=... loaded=... seconds=...` | The result. `http=None` means no HTTP response was recorded (for example, missing credentials). |
 
-The inventory below covers maintained repository files. Runtime files and
-generated files observed in the working directory are listed separately to
-make clear what is not source-controlled.
+`ingestion_log.status`: `SUCCESS` = new file loaded and counts match; `SKIPPED` = identical content already loaded, `rows_loaded` is 0; `FAILED` = extraction, header check, load, count check or logging failed (exit code 1). `SUCCESS` and `SKIPPED` exit with 0.
 
-### Repository root
+**Stages** (`stages.py`, shown in the Kestra task logs)
+
+| Line | Meaning |
+|---|---|
+| `STAGE START name=...` / `STAGE OK name=... seconds=...` | The stage began / finished with exit 0. |
+| `EXTRACT OK file=... sha256=... http=200 bytes=...` | The CSV and its fingerprint. |
+| `CLEAN rows_raw=N rows_clean=N exact_duplicates_removed=0` | Row counts before and after cleaning. |
+| `CLEAN OK staging committed rows=N` | Pre-load checks passed and staging was written. |
+| `LOAD OK dw committed {...}` | Post-load checks passed; the warehouse row counts follow. |
+| `QUALITY OK checks_passed=34` | The committed warehouse passed every SQL check. |
+| `STAGE FAILED name=... error=Type: message` | The stage exited with 1; the message says why. |
+
+**Quality checks**
+
+| Line | Meaning |
+|---|---|
+| `DQ PASS [check_name]` | One check passed. |
+| `DQ FAIL [check_name]: message` | One check failed; the message gives the failing row count or percentage. |
+| `DQ SUMMARY [post-load]: 34 passed, 0 failed` | Totals for the SQL tier. |
+| `PIPELINE SUMMARY status=SUCCESS` | End of the command-line `clean` service. |
+
+**Kestra Gantt.** One bar per task: green = succeeded, red = failed. `success` and `pipeline_failed` are short log tasks. After a failure, later tasks do not appear because Kestra never started them.
+
+## 10. Configuration
+
+Copy `.env.example` to `.env` and edit it. `.env` is git-ignored.
+
+| Variable | Used for |
+|---|---|
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | The analytical database. |
+| `PGADMIN_EMAIL`, `PGADMIN_PASSWORD` | pgAdmin login. |
+| `KAGGLE_USERNAME`, `KAGGLE_KEY` | Kaggle API access (Kaggle **Settings -> API**). |
+| `KAGGLE_DATASET` | Dataset slug, default `arimancy/caiso-hourly-demand-weather`. |
+| `MAX_RETRIES`, `RAW_DIR` | Download retries; where raw CSVs are written for command-line runs. |
+| `KESTRA_ADMIN_EMAIL`, `KESTRA_ADMIN_PASSWORD` | Kestra UI login. |
+| `KESTRA_DB_PASSWORD`, `KESTRA_PORT` | Kestra's metadata database; the UI port (default 8085). |
+| `SECRET_KAGGLE_USERNAME`, `SECRET_KAGGLE_KEY`, `SECRET_POSTGRES_PASSWORD` | Base64 copies of the plain values, written by `scripts/make_kestra_secrets.sh`. Flows read them with `secret()`. |
+| `KESTRA_IMAGE`, `PIPELINE_NETWORK` | Optional overrides: the Kestra image (pinned by digest in the Compose file) and the Docker network name. |
+
+Kestra reads `SECRET_*` and flow files only at startup, so after changing either run `docker compose up -d --force-recreate kestra`.
+
+## 11. File inventory
+
+Runtime files (`.env`, `data/`, Python caches) are not source and are not listed.
+
+**Root**
 
 | File | Role |
 |---|---|
-| [`README.md`](README.md) | Project introduction, setup and command reference, ingestion details, troubleshooting, and project roadmap. |
-| [`PROJECT_GUIDE.md`](PROJECT_GUIDE.md) | This guide: architecture, service-to-file flows, schema overview, operating steps, and file inventory. |
-| [`DATA_QUALITY.md`](DATA_QUALITY.md) | Complete Python/SQL quality rule catalog, thresholds, failure behavior, transaction ownership, and evidence notes. |
-| [`docker-compose.yml`](docker-compose.yml) | Defines PostgreSQL, pgAdmin, ingestion, and cleaning services, their environment, ports, volumes, health dependency, profiles, and network. |
-| [`.env.example`](.env.example) | Safe template for database/pgAdmin settings and Kaggle configuration. Copy to local `.env`; keep credentials private. |
-| [`.dockerignore`](.dockerignore) | Excludes Git data, credentials, runtime data, docs, and unrelated folders from Docker build context. |
-| [`.gitignore`](.gitignore) | Excludes credentials, data, logs, Python caches, local environments, and database files from Git. |
-| [`.gitattributes`](.gitattributes) | Requests LF-normalized text and treats PNG/PDF assets as binary. |
+| `README.md` | Overview and run steps. |
+| `PROJECT_GUIDE.md` | This guide. |
+| `OPERATIONS.md` | Command reference and troubleshooting. |
+| `DATA_QUALITY.md` | The quality rules, thresholds and failure policy. |
+| `docker-compose.yml` | All services, volumes and the network. |
+| `.env.example` | Template for `.env`. |
+| `.dockerignore`, `.gitignore`, `.gitattributes` | Build-context exclusions, Git exclusions (secrets, data, logs), line-ending rules. |
 
-### `scripts/`
-
-| File | Role and main contents |
-|---|---|
-| [`scripts/Dockerfile`](scripts/Dockerfile) | Builds the Python 3.11 image, installs pinned requirements, copies scripts and SQL, and defaults the container command to ingestion. |
-| [`scripts/requirements.txt`](scripts/requirements.txt) | Pins `requests`, `psycopg2-binary`, and `pandas`. |
-| [`scripts/extract.py`](scripts/extract.py) | `SourceResult` and `fetch_source()`: authenticate to Kaggle, retry transient download errors, extract exactly one CSV, save it unchanged, and calculate checksum/size metadata. |
-| [`scripts/ingest.py`](scripts/ingest.py) | `main()`, `count_csv_rows()`, and `get_http_status()`: orchestrates schema setup, extraction, deduplication by SHA-256, row-count comparison, run logging, and exit status. |
-| [`scripts/load_raw.py`](scripts/load_raw.py) | `connect()`, `ensure_schema()`, `already_loaded()`, `load_csv()`, and `record_run()`: PostgreSQL access, schema initialization, header validation, `COPY` loading, digest lookup, and ingestion logging. |
-| [`scripts/clean.py`](scripts/clean.py) | `CleanStats`, `select_source_batch()`, `read_raw_batch()`, `clean_dataframe()`, `handle_duplicates()`, `clean_batch()`, `load_staging()`, and `log_stats()`: typed transformation, duplicate policy, stats, and full staging refresh. |
-| [`scripts/run_pipeline.py`](scripts/run_pipeline.py) | `run_pipeline()`, `execute_sql_file()`, and `get_dw_counts()`: end-to-end transaction coordinator for cleaning, both quality tiers, DDL, warehouse load, rollback/commit, and final summary. |
-| [`scripts/preload_checks.py`](scripts/preload_checks.py) | Declared clean-stage columns and dtypes, thresholds, and `run_preload_checks()` for schema, count, timestamp, missingness, demand, and range validation. |
-| [`scripts/run_quality.py`](scripts/run_quality.py) | `run_quality()` executes parameterized post-load SQL on a caller-owned connection; `main()` supports standalone checking. |
-| [`scripts/dq_common.py`](scripts/dq_common.py) | `CheckResult`, `DataQualityError`, and `log_results()` shared by validation code and demos. |
-| [`scripts/demo_preload_fail.py`](scripts/demo_preload_fail.py) | Injects a selected defect into a copied in-memory clean DataFrame and confirms pre-load checks reject it without a database write. |
-| [`scripts/demo_quality_fail.py`](scripts/demo_quality_fail.py) | Copies warehouse tables to `dw_test`, injects a duplicate key, negative demand, orphan city reference, or null spike, runs the normal SQL checks, and removes the test schema. |
-| [`scripts/logging_config.py`](scripts/logging_config.py) | `UTCFormatter`, `add_stdout_handler()`, and `get_logger()` configure shared UTC-formatted stdout logging. |
-| `scripts/.gitkeep` | Empty placeholder to retain the scripts directory in Git; no runtime behavior. |
-
-### `sql/`
+**`scripts/`**
 
 | File | Role |
 |---|---|
-| [`sql/01_raw_schema.sql`](sql/01_raw_schema.sql) | Creates `raw_data.raw_caiso_hourly`, its batch index, and `raw_data.ingestion_log`. |
-| [`sql/02_raw_proof.sql`](sql/02_raw_proof.sql) | Read-only proof queries for row totals, sample rows, batch counts, recent ingestion attempts, and column types. |
-| [`sql/03_profile_raw.sql`](sql/03_profile_raw.sql) | Profiles the latest raw batch for missing values, duplicates, parseability, time/calendar conventions, ranges, and flags. |
-| [`sql/04_schema_dw.sql`](sql/04_schema_dw.sql) | Creates the `dw` dimensions and facts with PK/FK/unique/check constraints and query-supporting indexes. |
-| [`sql/05_load_dw.sql`](sql/05_load_dw.sql) | Truncates and reloads the warehouse from clean staging; transaction control stays with the caller. |
-| [`sql/06_views_q1.sql`](sql/06_views_q1.sql) | Creates Q1 temperature-bin and demand-slope views. |
-| [`sql/07_views_q2.sql`](sql/07_views_q2.sql) | Creates Q2 seasonal hourly load-shape and midday-dip views. |
-| [`sql/08_views_q3.sql`](sql/08_views_q3.sql) | Creates Q3 calendar peak and city-temperature correlation/ranking views. |
-| [`sql/quality_checks.sql`](sql/quality_checks.sql) | Returns named post-load checks, failed-row counts, and details for the schema selected by `scripts/run_quality.py`. |
-| `sql/.gitkeep` | Empty placeholder to retain the SQL directory in Git; no runtime behavior. |
+| `Dockerfile`, `requirements.txt` | Builds the Python 3.11 pipeline image with pinned `requests`, `psycopg2-binary`, `pandas`. |
+| `extract.py` | Kaggle download, retries, unchanged CSV, SHA-256. |
+| `ingest.py` | One ingestion run: batch ID, skip guard, load, log. |
+| `load_raw.py` | Connection, schema setup, header check, `COPY` load, digest lookup, run logging. |
+| `clean.py` | Batch selection, typing, duplicate policy, staging refresh. |
+| `preload_checks.py` | The 19 Python pre-load checks. |
+| `run_pipeline.py` | The command-line pipeline: clean, checks, staging, `dw`, views, post-load checks, commit or rollback. |
+| `run_quality.py` | Runs the 34 SQL checks (also standalone). |
+| `dq_common.py` | Shared check result type, error class and log format. |
+| `stages.py` | One stage per call, used by every Kestra task. |
+| `demo_preload_fail.py` | Injects a defect into an in-memory copy to show a pre-load rejection. |
+| `demo_quality_fail.py` | Corrupts a copy of `dw` (`dw_test`) to show a post-load failure. |
+| `logging_config.py` | UTC-timestamped stdout logging. |
+| `make_kestra_secrets.sh` | Writes the base64 `SECRET_*` values into `.env`. |
 
-### `docs/`
-
-| File | Role |
-|---|---|
-| [`docs/Project_Proposal_CAISO_Demand_Weather.pdf`](docs/Project_Proposal_CAISO_Demand_Weather.pdf) | Static project proposal; read with a PDF viewer, not executed by the pipeline. |
-| [`docs/architecture_phase2.png`](docs/architecture_phase2.png) | Static Phase 2 architecture diagram embedded in the README. |
-| [`docs/er_diagram.md`](docs/er_diagram.md) | Mermaid description of the warehouse entities and relationships. |
-| [`docs/er_diagram.png`](docs/er_diagram.png) | Rendered entity relationship diagram. |
-| [`docs/phase2_notes.md`](docs/phase2_notes.md) | Ingestion, raw storage, and profiling findings summary. |
-| [`docs/phase2_profiling_details.md`](docs/phase2_profiling_details.md) | Detailed outputs and interpretation for `sql/03_profile_raw.sql`. |
-| [`docs/phase3_notes.md`](docs/phase3_notes.md) | Phase 3 requirement coverage, data-cleaning decisions and counts, warehouse rationale, analytical JOIN justifications, and sample results. |
-| [`docs/lab_demo_checklist.md`](docs/lab_demo_checklist.md) | Earlier ingestion-focused live demonstration steps and questions. |
-| [`docs/lab_demo_checklist_phase3.md`](docs/lab_demo_checklist_phase3.md) | Phase 3 pipeline, QA, warehouse inspection, analytical-view, and failure-demo runbook. |
-| [`docs/.gitkeep`](docs/.gitkeep) | Empty placeholder to retain `docs/` in Git. |
-| [`docs/evidence/quality_pass.txt`](docs/evidence/quality_pass.txt) | Captured post-load pass-run output on an isolated test warehouse. |
-| [`docs/evidence/quality_fail_duplicate_pk.txt`](docs/evidence/quality_fail_duplicate_pk.txt) | Captured duplicate-primary-key failure output from the isolated quality demo. |
-| [`docs/evidence/quality_fail_negative_demand.txt`](docs/evidence/quality_fail_negative_demand.txt) | Captured negative-demand failure output from the isolated quality demo. |
-| [`docs/evidence/quality_fail_orphan_fk.txt`](docs/evidence/quality_fail_orphan_fk.txt) | Captured orphan-foreign-key failure output from the isolated quality demo. |
-| [`docs/evidence/quality_fail_null_spike.txt`](docs/evidence/quality_fail_null_spike.txt) | Captured null-threshold failure output from the isolated quality demo. |
-
-### `flows/`
+**`sql/`**
 
 | File | Role |
 |---|---|
-| `flows/.gitkeep` | Empty placeholder; no Kestra or other orchestration flow is implemented in this directory. |
+| `01_raw_schema.sql` | `raw_data` tables and index. |
+| `02_raw_proof.sql` | Read-only proof queries on the raw layer. |
+| `03_profile_raw.sql` | Profiles the latest raw batch. |
+| `04_schema_dw.sql`, `05_load_dw.sql` | Warehouse tables with keys and constraints; the full-refresh load. |
+| `06_views_q1.sql`, `07_views_q2.sql`, `08_views_q3.sql` | The six analytical views. |
+| `09_idempotency_counts.sql` | Row counts, duplicate checks and fingerprint for re-run comparisons. |
+| `10_inspect_warehouse.sql` | Raw/clean/warehouse count comparison and the key list. |
+| `quality_checks.sql` | The post-load checks, run by `run_quality.py`. |
 
-### Runtime and ignored files observed in the current working tree
+**`flows/`**: `caiso_pipeline.yaml`, the Kestra flow (five tasks, error handler, daily trigger).
 
-These are not maintained source files and are excluded from Git. The CSV names
-are timestamp-specific downloaded inputs; future runs may create more files.
+**`docs/`**
 
-| Current file(s) | Role |
+| File | Role |
 |---|---|
-| `data/raw/caiso_hourly_20261116T124946Z.csv`, `data/raw/caiso_hourly_20261116T194242Z.csv`, `data/raw/caiso_hourly_20261116T194442Z.csv`, `data/raw/caiso_hourly_20261116T222245Z.csv`, `data/raw/caiso_hourly_20261116T224003Z.csv`, `data/raw/caiso_hourly_20261122T132933Z.csv` | Local source CSV snapshots produced by ingestion. They preserve the source file contents and are not tracked. |
-| `.env` | Local Compose and Kaggle settings. It is ignored and may contain secrets; never commit it or publish its values. |
-| `scripts/__pycache__/clean.cpython-314.pyc`, `scripts/__pycache__/demo_preload_fail.cpython-314.pyc`, `scripts/__pycache__/demo_quality_fail.cpython-314.pyc`, `scripts/__pycache__/dq_common.cpython-314.pyc`, `scripts/__pycache__/extract.cpython-314.pyc`, `scripts/__pycache__/ingest.cpython-314.pyc`, `scripts/__pycache__/load_raw.cpython-314.pyc`, `scripts/__pycache__/logging_config.cpython-314.pyc`, `scripts/__pycache__/preload_checks.cpython-314.pyc`, `scripts/__pycache__/run_pipeline.cpython-314.pyc`, `scripts/__pycache__/run_quality.cpython-314.pyc` | Python-generated bytecode caches for script modules; disposable runtime artifacts, not source. |
-| `docs/logs/README.md` | Local instructions for capturing pre-load pass/failure runs; it explicitly notes the neighboring logs were not regenerated during that prior audit. |
-| `docs/logs/preload_fail_duplicate_ts.log`, `docs/logs/preload_fail_missing_column.log`, `docs/logs/preload_fail_negative_demand.log`, `docs/logs/preload_pass.log` | Pre-existing local pre-load run outputs. Treat them as unverified historical logs, not proof of a current run. |
-
-`.git/` contains repository metadata, not application code, and is intentionally
-not enumerated. Empty placeholders (`.gitkeep`) and runtime logs do not affect
-the pipeline.
+| `DEMO.md` | Live-demo runbook and likely questions. |
+| `phase2_notes.md`, `phase2_profiling_details.md` | Ingestion and raw-data profiling findings. |
+| `phase3_notes.md` | Cleaning decisions, warehouse design, analytical views, evidence. |
+| `phase5_notes.md` | Kestra flow, idempotency, limitations. |
+| `er_diagram.md`, `er_diagram.png` | Warehouse entity relationships. |
+| `architecture_phase2.png` | Phase 2 architecture image. |
+| `Project_Proposal_CAISO_Demand_Weather.pdf` | The Phase 1 proposal. |
+| `evidence/` | Captured quality-check output (pass run and four failure cases). |

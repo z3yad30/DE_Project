@@ -10,20 +10,31 @@ Quality gates run before and after the warehouse load:
    successful raw batch. `run_quality(connection, schema="dw")` uses the caller's
    open connection and does not commit, roll back, or close it.
 
-Run the standalone post-load checker with:
+## Where the checks run
+
+| Pipeline step | Checks | On failure |
+|---|---|---|
+| Kestra task `clean` (command line: first part of the `clean` service) | The 19 Python pre-load checks | Nothing is written to staging; the stage exits 1 and every later task is skipped. |
+| Kestra task `load_warehouse` (command line: same run) | The 34 SQL post-load checks, inside the transaction that rebuilds `dw` | The transaction rolls back, `dw` keeps its previous contents, and `quality_checks` is skipped. |
+| Kestra task `quality_checks` | The same 34 checks again, against what is committed in `dw` | The task fails and the execution is marked failed. |
+
+Run the checks from the repository root. The scripts live in the pipeline image, so run them through the `clean` service:
 
 ```sh
-python scripts/run_quality.py
+# standalone post-load checks against the current dw
+docker compose run --rm clean python scripts/run_quality.py
+
+# post-load failure demos on an isolated copy of dw (the real tables are not modified)
+docker compose run --rm clean python scripts/demo_quality_fail.py --case duplicate_pk
+docker compose run --rm clean python scripts/demo_quality_fail.py --case negative_demand
+docker compose run --rm clean python scripts/demo_quality_fail.py --case orphan_fk
+docker compose run --rm clean python scripts/demo_quality_fail.py --case null_spike
+
+# pre-load failure demo on an in-memory copy (see --help for the other cases)
+docker compose run --rm clean python scripts/demo_preload_fail.py --case negative_demand
 ```
 
-Run a failure demonstration against an isolated copy of the warehouse with:
-
-```sh
-python scripts/demo_quality_fail.py --case duplicate_pk
-python scripts/demo_quality_fail.py --case negative_demand
-python scripts/demo_quality_fail.py --case orphan_fk
-python scripts/demo_quality_fail.py --case null_spike
-```
+In Kestra, execute the flow with the input `inject_failure` switched on to run the pre-load failure demo as the `clean` task.
 
 ## Rules
 

@@ -91,17 +91,19 @@ The full explanation and the measured evidence are in [docs/phase5_notes.md](doc
 flows/      Kestra flow (caiso_pipeline.yaml)
 scripts/    Python: extract, ingest, clean, quality checks, stage runner, Dockerfile
 sql/        Schemas, warehouse load, analytical views, quality checks
-docs/       Phase notes, ER diagram, architecture image, evidence
+docs/       Phase notes, demo runbook, ER diagram, architecture image, evidence
 docker-compose.yml, .env.example
 ```
 
 ## More documentation
 
-- [OPERATIONS.md](OPERATIONS.md): command reference, how ingestion and cleaning work, file-by-file inventory, troubleshooting.
-- [PROJECT_GUIDE.md](PROJECT_GUIDE.md): service-by-service walkthrough and schema overview.
+- [PROJECT_GUIDE.md](PROJECT_GUIDE.md): start here to understand the project: concepts, architecture, services, every pipeline stage, data model, how to read the output, file inventory.
+- [OPERATIONS.md](OPERATIONS.md): command reference, ways to inspect the data, troubleshooting.
+- [docs/DEMO.md](docs/DEMO.md): live-demo runbook and likely questions.
 - [DATA_QUALITY.md](DATA_QUALITY.md): validation rules, thresholds and failure handling.
+- [docs/phase2_notes.md](docs/phase2_notes.md) and [docs/phase2_profiling_details.md](docs/phase2_profiling_details.md): ingestion and raw-data profiling findings.
+- [docs/phase3_notes.md](docs/phase3_notes.md): cleaning decisions, warehouse design, analytical views.
 - [docs/phase5_notes.md](docs/phase5_notes.md): Kestra flow, idempotency, limitations.
-- [docs/phase3_notes.md](docs/phase3_notes.md): warehouse design and cleaning decisions.
 
 ## Project status
 
