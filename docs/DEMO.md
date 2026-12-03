@@ -103,6 +103,14 @@ These use the pipeline image and never modify the real warehouse.
 
    - *Expect:* `FAILED`, `http=None`, exit code 1, and a `FAILED` row in `raw_data.ingestion_log`. This shows failure handling; it is not a 401 demo. Kaggle's public dataset endpoint still answered 200 with a deliberately wrong key, so do not present a 401 unless you see one.
 
+## Part 6: Dashboard
+
+1. **Open the dashboard.** Open `docs/phase6/DE_Project_Dashboard.pbix` in Power BI Desktop and press **Refresh** (PostgreSQL at `localhost:5432`).
+   - *Say:* "One page per analytical question. Every visual reads a `dw` view, so each number can be reproduced in SQL."
+   - *Expect:* 3 pages, KPI cards and charts filled, `year` and `season` slicers working on the Q2 page.
+2. **Reconcile one number live.** Run the matching view in psql (see `docs/phase6_notes.md`) and compare it with the card.
+3. **State the insights.** The three findings are in `docs/phase6_notes.md`, section 3.
+
 ## Questions you may be asked
 
 **Ingestion and raw layer**
