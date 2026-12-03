@@ -63,6 +63,14 @@ docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql
 
 On the real dataset this prints 98,968 rows in `fact_demand`, 98,968 x 7 cities = 692,776 rows in `fact_city_temperature`, and zero duplicates. Run the flow again and the numbers do not change; `raw_data.ingestion_log` only gains a `SKIPPED` row. You can also browse the data in pgAdmin (register a server with host `postgres`, port `5432`, and the credentials from `.env`).
 
+## Dashboard
+
+A 3-page Power BI dashboard (one page per analytical question) reads the six `dw` views. File: `docs/phase6/DE_Project_Dashboard.pbix`; slides: `docs/phase6/DE_Project_Presentation.pptx`; screenshots: `docs/phase6/ScreenShots/`. To open it, install Power BI Desktop (Windows), connect to PostgreSQL at `localhost:5432` with the credentials from `.env` and refresh. Details and key findings: [docs/phase6_notes.md](docs/phase6_notes.md).
+
+- Follow [Run the dashboard on your own machine](docs/phase6_notes.md#run-the-dashboard-on-your-own-machine) for clone setup and data-load verification.
+- The guide covers the Power BI PostgreSQL connection, refresh, and troubleshooting.
+- Run its reconciliation SQL and compare the results with the linked reconciliation table.
+
 ## Analytical questions
 
 1. **Temperature effect:** how does temperature affect hourly demand, and at what temperature does demand start to rise fast?
@@ -92,6 +100,7 @@ flows/      Kestra flow (caiso_pipeline.yaml)
 scripts/    Python: extract, ingest, clean, quality checks, stage runner, Dockerfile
 sql/        Schemas, warehouse load, analytical views, quality checks
 docs/       Phase notes, demo runbook, ER diagram, architecture image, evidence
+docs/phase6/  Power BI dashboard (.pbix), presentation, dashboard screenshots
 docker-compose.yml, .env.example
 ```
 
@@ -104,6 +113,7 @@ docker-compose.yml, .env.example
 - [docs/phase2_notes.md](docs/phase2_notes.md) and [docs/phase2_profiling_details.md](docs/phase2_profiling_details.md): ingestion and raw-data profiling findings.
 - [docs/phase3_notes.md](docs/phase3_notes.md): cleaning decisions, warehouse design, analytical views.
 - [docs/phase5_notes.md](docs/phase5_notes.md): Kestra flow, idempotency, limitations.
+- [docs/phase6_notes.md](docs/phase6_notes.md): dashboard, insights, reconciliation, final checklist.
 
 ## Project status
 
@@ -114,13 +124,13 @@ docker-compose.yml, .env.example
 | 3 | Cleaning, star schema, SQL views | Done |
 | 4 | Data quality checks | Done (delivered with Phase 3) |
 | 5 | Kestra orchestration and idempotency | Done: flow run on the real dataset, failure demo and idempotent re-run verified. Kestra UI screenshots still to be added. |
-| 6 | Dashboard, final documentation, demo | Not started |
+| 6 | Dashboard, final documentation, demo | Done: Power BI dashboard (3 pages), slides and notes in `docs/phase6/`, see [docs/phase6_notes.md](docs/phase6_notes.md) |
 
-The architecture image in `docs/` shows the Phase 2 implementation; the final diagram will be added in Phase 6.
+The architecture image `docs/architecture_phase2.png` shows the Phase 2 implementation; see `docs/phase6_notes.md` for the final-diagram item.
 
 ## Team
 
-| Name | Contributions (Phases 1-3) |
+| Name | Contributions (Phases 1-3; add Phases 4-6) |
 |---|---|
 | Hisham Wael Hosny | Dataset description and data dictionary, raw data profiling, pre-load checks, Q2 views |
 | Zeyad Mohamed | Docker and Compose setup (PostgreSQL, pgAdmin), GitHub repo, pipeline runner, Q1 views, README |

@@ -31,7 +31,7 @@ This guide explains how the project works, from the idea down to every file. Rea
 
 **Technology.** Docker Compose, PostgreSQL 16, Python 3.11 (pandas, psycopg2, requests), SQL, Kestra 2.0.
 
-**Status.** Phases 1 to 5 are done, Phase 6 (dashboard, final documentation, demo) is not. The phase table is in the README.
+**Status.** Phases 1 to 6 are done (Phase 6: dashboard, final documentation, demo; see docs/phase6_notes.md). The phase table is in the README.
 
 ## 2. The dataset
 
