@@ -1,0 +1,192 @@
+id: caiso_pipeline
+namespace: de_project
+description: |
+  End-to-end CAISO demand + weather pipeline:
+  extract (Kaggle) -> ingest (raw_data) -> clean (pre-load checks, staging)
+  -> load (star schema + views, post-load gate) -> quality (SQL checks).
+  A failing task stops every task after it. Re-running on unchanged data is
+  safe: ingestion skips an already-loaded file hash and the warehouse is a
+  full TRUNCATE + INSERT refresh from the latest successful raw batch.
+
+  Kestra 2.0 removed pluginDefaults, so the container image, Docker runner and
+  environment are written out on every task below on purpose.
+
+labels:
+  project: de_project
+  dataset: caiso_hourly_demand_weather
+
+inputs:
+  - id: inject_failure
+    type: BOOL
+    defaults: false
+    description: >
+      Demo only. When true, the clean task runs the pre-load failure demo
+      (an injected negative demand value) so you can show a failed task and
+      the halted downstream tasks. Leave false for normal runs.
+
+# Never let two executions write to the same tables at once.
+concurrency:
+  limit: 1
+  behavior: QUEUE
+
+tasks:
+  - id: extract
+    type: io.kestra.plugin.scripts.shell.Commands
+    description: >
+      Download the Kaggle ZIP and write the original CSV to timestamped raw storage.
+    timeout: PT20M
+    retry:
+      type: constant
+      interval: PT1M
+      maxAttempts: 2
+    containerImage: de-pipeline:latest
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: "{{ envs.pipeline_network }}"
+      volumes:
+        - raw_files:/data/raw
+    env:
+      PYTHONUNBUFFERED: "1"
+      RAW_DIR: /data/raw
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "{{ envs.postgres_user }}"
+      POSTGRES_DB: "{{ envs.postgres_db }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      KAGGLE_USERNAME: "{{ secret('KAGGLE_USERNAME') }}"
+      KAGGLE_KEY: "{{ secret('KAGGLE_KEY') }}"
+      KAGGLE_DATASET: "{{ envs.kaggle_dataset }}"
+      MAX_RETRIES: "3"
+    commands:
+      - python /app/scripts/stages.py extract
+  - id: ingest
+    type: io.kestra.plugin.scripts.shell.Commands
+    description: >
+      Load the raw CSV into raw_data.raw_caiso_hourly and record the attempt in raw_data.ingestion_log. An identical file (same SHA-256) is skipped.
+    timeout: PT20M
+    containerImage: de-pipeline:latest
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: "{{ envs.pipeline_network }}"
+      volumes:
+        - raw_files:/data/raw
+    env:
+      PYTHONUNBUFFERED: "1"
+      RAW_DIR: /data/raw
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "{{ envs.postgres_user }}"
+      POSTGRES_DB: "{{ envs.postgres_db }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      KAGGLE_USERNAME: "{{ secret('KAGGLE_USERNAME') }}"
+      KAGGLE_KEY: "{{ secret('KAGGLE_KEY') }}"
+      KAGGLE_DATASET: "{{ envs.kaggle_dataset }}"
+      MAX_RETRIES: "3"
+    commands:
+      - python /app/scripts/stages.py ingest
+  - id: clean
+    type: io.kestra.plugin.scripts.shell.Commands
+    description: >
+      Clean the latest successful raw batch, run the pre-load quality checks, and refresh the clean staging table only if every check passes.
+    timeout: PT20M
+    containerImage: de-pipeline:latest
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: "{{ envs.pipeline_network }}"
+      volumes:
+        - raw_files:/data/raw
+    env:
+      PYTHONUNBUFFERED: "1"
+      RAW_DIR: /data/raw
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "{{ envs.postgres_user }}"
+      POSTGRES_DB: "{{ envs.postgres_db }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      KAGGLE_USERNAME: "{{ secret('KAGGLE_USERNAME') }}"
+      KAGGLE_KEY: "{{ secret('KAGGLE_KEY') }}"
+      KAGGLE_DATASET: "{{ envs.kaggle_dataset }}"
+      MAX_RETRIES: "3"
+    commands:
+      - |
+        if [ "{{ inputs.inject_failure }}" = "true" ]; then
+          echo "inject_failure=true: running the pre-load failure demo"
+          python /app/scripts/demo_preload_fail.py --case negative_demand
+        else
+          python /app/scripts/stages.py clean
+        fi
+  - id: load_warehouse
+    type: io.kestra.plugin.scripts.shell.Commands
+    description: >
+      Rebuild the star schema (TRUNCATE + INSERT) and the analytical views in one transaction; commit only if all post-load checks pass.
+    timeout: PT20M
+    containerImage: de-pipeline:latest
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: "{{ envs.pipeline_network }}"
+      volumes:
+        - raw_files:/data/raw
+    env:
+      PYTHONUNBUFFERED: "1"
+      RAW_DIR: /data/raw
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "{{ envs.postgres_user }}"
+      POSTGRES_DB: "{{ envs.postgres_db }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      KAGGLE_USERNAME: "{{ secret('KAGGLE_USERNAME') }}"
+      KAGGLE_KEY: "{{ secret('KAGGLE_KEY') }}"
+      KAGGLE_DATASET: "{{ envs.kaggle_dataset }}"
+      MAX_RETRIES: "3"
+    commands:
+      - python /app/scripts/stages.py load
+  - id: quality_checks
+    type: io.kestra.plugin.scripts.shell.Commands
+    description: >
+      Independently re-run the SQL post-load checks against what is committed in dw.
+    timeout: PT10M
+    containerImage: de-pipeline:latest
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: "{{ envs.pipeline_network }}"
+      volumes:
+        - raw_files:/data/raw
+    env:
+      PYTHONUNBUFFERED: "1"
+      RAW_DIR: /data/raw
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "{{ envs.postgres_user }}"
+      POSTGRES_DB: "{{ envs.postgres_db }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      KAGGLE_USERNAME: "{{ secret('KAGGLE_USERNAME') }}"
+      KAGGLE_KEY: "{{ secret('KAGGLE_KEY') }}"
+      KAGGLE_DATASET: "{{ envs.kaggle_dataset }}"
+      MAX_RETRIES: "3"
+    commands:
+      - python /app/scripts/stages.py quality
+  - id: success
+    type: io.kestra.plugin.core.log.Log
+    level: INFO
+    message: "Pipeline finished: all stages and quality checks passed (execution {{ execution.id }})."
+
+errors:
+  - id: pipeline_failed
+    type: io.kestra.plugin.core.log.Log
+    level: ERROR
+    message: >
+      Pipeline execution {{ execution.id }} failed. All downstream tasks were
+      skipped and the warehouse keeps its last successfully committed data.
+      Open the failed task's logs for the explicit error.
+
+triggers:
+  - id: daily_refresh
+    type: io.kestra.plugin.core.trigger.Schedule
+    description: Daily 06:00 Cairo time. Idempotent - an unchanged dataset is skipped at ingestion and the warehouse is rebuilt to identical counts.
+    cron: "0 6 * * *"
+    timezone: Africa/Cairo

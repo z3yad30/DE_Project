@@ -34,9 +34,8 @@
 
 Checked, none found: duplicates, invalid numerics and booleans, out-of-range values, timestamp format problems and hourly gaps.
 
-Full results: docs/phase2_profiling_details.md
+Full results: [phase2_profiling_details.md](phase2_profiling_details.md).
 
-## 4. AI usage disclosure
+## 4. AI usage
 
-ChatGPT (OpenAI) was used to assist with reviewing and editing the profiling SQL and this notes document. The author is responsible for checking the SQL against the repository schema, running the queries on the actual loaded batch, interpreting the results, and verifying every reported number against the query output. Any other AI tools used during preparation should also be named here so the disclosure remains complete and accurate.
-[TEAM: before submission, list every AI tool actually used on this project; this section must be complete and honest.]
+ChatGPT (OpenAI) was used to assist with reviewing and editing the profiling SQL and this notes document. The author is responsible for checking the SQL against the repository schema, running the queries on the actual loaded batch, interpreting the results, and verifying every reported number against the query output. The project-wide AI-usage statement is in the [README](../README.md#ai-usage).

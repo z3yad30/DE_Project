@@ -1,0 +1,133 @@
+# Operations Reference
+
+Commands and fixes. For what the project is and how it works, read the [Project Guide](PROJECT_GUIDE.md); for the first run, the [README](README.md).
+
+**Contents:** [1. Before you start](#1-before-you-start) | [2. Command reference](#2-command-reference) | [3. Inspect the data](#3-inspect-the-data) | [4. Re-runs and manual loads](#4-re-runs-and-manual-loads) | [5. Troubleshooting](#5-troubleshooting)
+
+## 1. Before you start
+
+Run every command from the repository root. The `psql` commands need the database settings from `.env` in your shell; load them once per terminal:
+
+```bash
+set -a; . ./.env; set +a
+```
+
+`docker compose exec -T` turns off the terminal so a SQL file can be redirected into `psql`. To keep the examples short, define a helper (optional):
+
+```bash
+psql_db() { docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"; }
+# usage: psql_db < sql/09_idempotency_counts.sql      or      psql_db -c 'SELECT 1'
+```
+
+## 2. Command reference
+
+### Stack
+
+| Command | What it does |
+|---|---|
+| `docker compose up -d` | Starts `postgres`, `pgadmin`, `kestra_db` and `kestra`, and builds the pipeline image (`pipeline-image` then exits). |
+| `docker compose up -d --build` | Same, rebuilding the image first. Use after changing scripts, SQL or `requirements.txt`. |
+| `docker compose ps` / `ps -a` | Running containers / all containers, including the exited `pipeline_image_build`. |
+| `docker compose up -d --force-recreate kestra` | Restarts Kestra so it re-reads `flows/` and the `SECRET_*` values. |
+| `docker compose logs -f kestra` | Follows a service's logs (replace `kestra` with `postgres`, `pgadmin`, ...). Stop with Ctrl+C. |
+| `docker compose down` | Removes containers and the network; keeps volumes and `data/raw/`. |
+| `docker compose down -v` | **Also deletes the named volumes: the analytical database, pgAdmin and Kestra state.** Only when you want a blank start. |
+
+### Pipeline from the command line
+
+| Command | What it does | Success looks like |
+|---|---|---|
+| `docker compose run --rm ingest` | Extract + ingest in one container. | `SUMMARY ... status=SUCCESS` or `status=SKIPPED`. |
+| `docker compose run --rm --build clean` | Clean, pre-load checks, staging, warehouse, views, post-load checks in one transaction. Build first. | `DQ PASS` lines and `PIPELINE SUMMARY status=SUCCESS`. A failure rolls back and exits 1. |
+| `docker compose run --rm clean` | Same, without rebuilding. | Same. |
+| `docker compose run --rm clean python scripts/stages.py <stage>` | One stage (`clean`, `load`, `quality`), exactly as Kestra runs it. | `STAGE OK`, or `STAGE FAILED` with the error. |
+
+`extract` and `ingest` also need the raw folder and the Kaggle variables, so use `docker compose run --rm ingest` for them. To run the whole flow, use Kestra (README, [Run it](README.md#run-it)).
+
+### Quality checks and failure demos
+
+| Command | What it does | Success looks like |
+|---|---|---|
+| `docker compose run --rm clean python scripts/run_quality.py` | The 34 SQL checks on the current `dw`, without cleaning. | One line per check, `DQ SUMMARY`. |
+| `docker compose run --rm clean python scripts/demo_preload_fail.py --case negative_demand` | Injects negative demand into an in-memory copy and runs the pre-load checks. | `demand_mwh_positive` fails, exit 1, nothing is written. |
+| `docker compose run --rm clean python scripts/demo_quality_fail.py --case negative_demand` | Copies `dw` to `dw_test`, corrupts the copy, runs the SQL checks, drops `dw_test`. | The check fails, exit 1, `dw` is untouched. |
+
+Other cases: `--case duplicate_pk`, `orphan_fk`, `null_spike` (post-load); `--help` lists the pre-load cases. The rules are in [DATA_QUALITY.md](DATA_QUALITY.md).
+
+### SQL scripts
+
+Run each with `psql_db < sql/<file>` (helper above) or the full `docker compose exec -T postgres psql ... < sql/<file>`.
+
+| File | Purpose |
+|---|---|
+| `02_raw_proof.sql` | Raw layer: totals, sample rows, batches, recent log rows, column types. Read-only. |
+| `03_profile_raw.sql` | Profiles the latest raw batch (see [phase2_profiling_details.md](docs/phase2_profiling_details.md)). Read-only. |
+| `06_views_q1.sql`, `07_views_q2.sql`, `08_views_q3.sql` | (Re)create the six analytical views. The pipeline already does this on every load; run them by hand only after changing a view. |
+| `09_idempotency_counts.sql` | Table counts, duplicate checks and a content fingerprint. Run before and after a re-run to prove nothing changed. |
+| `10_inspect_warehouse.sql` | Raw, clean and warehouse row counts for the latest batch, and the warehouse primary and foreign keys. |
+
+## 3. Inspect the data
+
+**With `psql`** (interactive):
+
+```bash
+docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+```
+
+```sql
+\dt raw_data.*
+\dt dw.*
+SELECT count(*) FROM raw_data.raw_caiso_hourly;
+SELECT * FROM raw_data.ingestion_log ORDER BY started_at DESC LIMIT 5;
+SELECT * FROM dw.v_q3_city_temp_demand_corr ORDER BY correlation_rank;
+```
+
+Exit with `\q`.
+
+**With pgAdmin** (http://localhost:8080, log in with `PGADMIN_EMAIL` / `PGADMIN_PASSWORD`):
+
+1. Right-click **Servers -> Register -> Server**; give it any name.
+2. On **Connection** enter host `postgres` (the Compose service name; `localhost` would mean the pgAdmin container itself), port `5432`, and `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` from `.env`.
+3. Browse **Databases -> your database -> Schemas -> raw_data / clean_data / dw -> Tables**; right-click a table and choose **View/Edit Data -> All Rows**.
+4. To run SQL, open **Tools -> Query Tool** on that database, paste the contents of a file such as `sql/10_inspect_warehouse.sql` and press F5. A `CREATE VIEW` message only confirms creation; query the view to see rows. `sql/quality_checks.sql` has placeholders for the Python runner and does not run in pgAdmin; use `scripts/run_quality.py`.
+
+**Raw CSV files.** Command-line runs write to `./data/raw/`. Kestra runs write to the Docker volume `raw_files`:
+
+```bash
+ls -lh data/raw
+docker run --rm -v raw_files:/d alpine ls -l /d
+```
+
+## 4. Re-runs and manual loads
+
+Running the pipeline again on unchanged data is safe: ingestion logs `SKIPPED`, deletes the redundant download when an identical copy is already in the raw folder, and the warehouse is rebuilt to identical counts. How it works and the evidence: [phase5_notes.md](docs/phase5_notes.md#3-idempotency-mechanism).
+
+Two things bypass that protection, on purpose:
+
+- **Manual loader:** `docker compose run --rm ingest python scripts/load_raw.py /data/raw/<file>.csv` skips the SHA-256 check and appends the file again with batch ID `manual-test` and no log row. Loading the same 98,968-row file twice gives 197,936 raw rows. Use it for tests only.
+- **Clearing the raw layer:** to remove all raw rows and the ingestion history, run in `psql`:
+
+  ```sql
+  TRUNCATE raw_data.raw_caiso_hourly;
+  DELETE FROM raw_data.ingestion_log;
+  ```
+
+  CSV files are not deleted, and `clean_data` and `dw` keep their data. The next full run (Kestra, or `ingest` then `clean`) loads the file again as a new batch; running `clean` alone fails because no successful raw batch exists.
+
+## 5. Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `Missing Kaggle credentials. Set KAGGLE_USERNAME and KAGGLE_KEY...` | Fill both in `.env`. The run is logged as `FAILED` with exit code 1 and no HTTP status. For Kestra also re-run `./scripts/make_kestra_secrets.sh` and `docker compose up -d --force-recreate kestra`. |
+| `Kaggle rejected credentials (401)` | Check the key under Kaggle **Settings -> API**. Note: the public dataset may still download with a wrong key, so a bad key is not a reliable way to produce a 401. |
+| Wrong dataset slug or no access | Check `KAGGLE_DATASET`. Kaggle answered 403 (not 404) for an invalid slug; the code fails immediately on both. |
+| Kestra says a secret is missing or empty | The `SECRET_*` lines in `.env` are empty or stale. Run `./scripts/make_kestra_secrets.sh`, then `docker compose up -d --force-recreate kestra`. |
+| A change in `flows/caiso_pipeline.yaml` has no effect | Kestra loads flows at startup. Run `docker compose up -d --force-recreate kestra`. |
+| A change in a script or SQL file has no effect | The files are copied into the image, not mounted. Run `docker compose up -d --build` (or `docker compose build` before `run`). |
+| `postgres` is not healthy yet | Wait and check `docker compose ps`. Dependent services start only after the healthcheck passes. |
+| `Connection refused` to PostgreSQL | From a container, the host is `postgres`, never `localhost`. Check `POSTGRES_HOST`. |
+| Host port 5432, 8080 or 8085 already in use | Another program uses it. Stop it, or change the host-side port in `docker-compose.yml` (Kestra: `KESTRA_PORT` in `.env`). |
+| New database credentials in `.env` are ignored | PostgreSQL applies them only when it creates an empty data directory. Either revert them or reset with `docker compose down -v` (this deletes the data). |
+| Files in `data/raw/` belong to root | Containers created them. Fix with `sudo chown -R $USER data`. |
+| `pipeline_image_build` shows `Exited (0)` | Normal; it only builds the image. |
+| Windows: line-ending warnings, or bind mounts not found | Use WSL and keep the checkout in the Linux filesystem (for example `~/DE_Project`). Run `git config --global core.autocrlf input`. |

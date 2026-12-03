@@ -1,6 +1,7 @@
 
 import os
 import csv
+import hashlib
 import sys
 import uuid
 import time
@@ -38,7 +39,56 @@ def count_csv_rows(csv_path):
         return sum(1 for row in reader)
 
 
-def main():
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def find_identical_file(new_path, sha256):
+    """Return the name of another CSV in the same folder with identical content."""
+    folder = os.path.dirname(new_path)
+    new_name = os.path.basename(new_path)
+    new_size = os.path.getsize(new_path)
+    for name in sorted(os.listdir(folder)):
+        candidate = os.path.join(folder, name)
+        if (
+            name == new_name
+            or not name.lower().endswith(".csv")
+            or os.path.getsize(candidate) != new_size
+        ):
+            continue
+        if file_sha256(candidate) == sha256:
+            return name
+    return None
+
+
+def discard_duplicate_download(new_path, sha256):
+    """Delete a freshly downloaded CSV that is byte-identical to one already kept.
+
+    Compares file content (SHA-256) with the other CSVs in the raw folder, not
+    the file name stored in the ingestion log, because that file may live in a
+    different folder or volume. The first copy always stays on disk, so no raw
+    data is lost and scheduled runs do not pile up identical 29 MB files.
+    Returns the name of the surviving copy, or None if this file is kept.
+    """
+    new_name = os.path.basename(new_path)
+    twin = find_identical_file(new_path, sha256)
+    if twin is None:
+        logger.info(
+            "Kept %s: no identical copy in this folder, so it is the raw copy",
+            new_name,
+        )
+        return None
+    os.remove(new_path)
+    logger.info("Removed duplicate download %s (identical to %s)", new_name, twin)
+    return twin
+
+
+def run_ingest(fetch):
+    """Run one ingestion attempt; `fetch` returns a SourceResult."""
     batch_id = uuid.uuid4().hex[:12]
     started_at = datetime.now(timezone.utc)
     start_time = time.time()
@@ -59,7 +109,7 @@ def main():
         ensure_schema()
 
         # 2. Download and save the raw dataset
-        result = fetch_source(RAW_DIR)
+        result = fetch()
 
         source_file = os.path.basename(result.path)
         sha256 = result.sha256
@@ -68,11 +118,22 @@ def main():
         # 3. Count the rows in the downloaded CSV
         rows_fetched = count_csv_rows(result.path)
         logger.info("Records fetched: %s", rows_fetched)
+        if rows_fetched == 0:
+            raise ValueError("Downloaded CSV contains no data rows")
 
         # 4. Check whether this exact file was already loaded
         if already_loaded(result.sha256):
             logger.info("SKIP: this exact file was already loaded")
             status = "SKIPPED"
+            try:
+                kept_name = discard_duplicate_download(
+                    result.path, result.sha256
+                )
+                if kept_name:
+                    # The log should point at a file that still exists.
+                    source_file = kept_name
+            except Exception:
+                logger.exception("Could not clean up duplicate download")
 
         else:
             # 5. Load the CSV into PostgreSQL
@@ -133,6 +194,11 @@ def main():
         )
 
     return exit_code
+
+
+def main():
+    """Download from Kaggle and ingest in one step (compose `ingest` service)."""
+    return run_ingest(lambda: fetch_source(RAW_DIR))
 
 
 if __name__ == "__main__":
