@@ -110,11 +110,13 @@ Python and SQL results use the shared `DQ PASS [name]` /
 `DQ FAIL [name]: <message>` log format. The runner reports every failed check,
 its count, and a summary, then raises `DataQualityError`.
 
-The transaction boundary belongs to the pipeline caller: it opens one
-transaction for batch selection, cleaning/load work, and post-load checks.
-`run_quality` uses that existing connection and never commits or closes it.
-If any check fails, the caller must stop later stages and roll back the
-transaction so failed warehouse data is not retained.
+Transaction boundaries depend on the runner. The command-line
+`scripts/run_pipeline.py` runs batch selection, cleaning, staging, warehouse
+load and both check tiers on one connection and rolls back if any step fails.
+Kestra runs separate stages: `clean` commits staging after pre-load checks,
+then `load_warehouse` rebuilds `dw` and runs post-load checks in a separate
+transaction. The `quality_checks` task verifies the committed warehouse.
+`run_quality` uses its caller's connection and never commits or closes it.
 
 ## Failure demonstration
 

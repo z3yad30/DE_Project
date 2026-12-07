@@ -1,6 +1,6 @@
-# Phase 2: Detailed Profiling Results
+# Raw Data Profiling Results
 
-The full output behind [phase2_notes.md](phase2_notes.md), produced by `sql/03_profile_raw.sql`. The ingestion and storage design is in that file and in the [Project Guide](../PROJECT_GUIDE.md). The results below are from the actual query outputs, not estimates.
+The detailed output behind [ingestion-and-profiling.md](ingestion-and-profiling.md), produced by `sql/03_profile_raw.sql`. The results below are from the recorded query outputs.
 
 **Dataset:** `arimancy/caiso-hourly-demand-weather` (Kaggle, CC BY 4.0)
 **Profiled batch:** `48e7a1d23f5a` (the most recently ingested batch at the time; failed and skipped attempts add no rows and are not profiled)
@@ -8,9 +8,9 @@ The full output behind [phase2_notes.md](phase2_notes.md), produced by `sql/03_p
 **Total rows:** 98,968
 **UTC timestamp coverage:** `2015-07-01 08:00:00+00` through `2026-10-14 23:00:00+00`
 
-## 1. Summary of checks
+## Summary of checks
 
-| Check / observation | Result | Interpretation / Phase 3 action |
+| Check / observation | Result | Interpretation / cleaning action |
 |---|---:|---|
 | Duplicate non-null `datetime_utc` groups | 0 | Checked; none found. |
 | Extra rows from duplicate non-null timestamps | 0 | Checked; none found. |
@@ -30,7 +30,7 @@ The full output behind [phase2_notes.md](phase2_notes.md), produced by `sql/03_p
 | Missing hourly UTC timestamps within the observed range | 0 | All expected hourly timestamps were present. |
 | UTC timestamps not aligned to the start of an hour | 0 | Every valid UTC timestamp had minute and second equal to zero. |
 
-## 2. Missing values
+## Missing values
 
 Columns with missing values in the raw batch:
 
@@ -42,9 +42,9 @@ Columns with missing values in the raw batch:
 | `cdd_65_daily` | 40 | 0.040% |
 | `hdd_65_daily` | 40 | 0.040% |
 
-Missing values are not automatically errors. The imputation-code column is mostly empty, so its NULLs must not be read as missing demand. What Phase 3 did with each is in [phase3_notes.md](phase3_notes.md#decisions).
+Missing values are not automatically errors. The imputation-code column is mostly empty, so its NULLs must not be read as missing demand. The cleaning decisions are in [cleaning-and-warehouse.md](cleaning-and-warehouse.md#cleaning-decisions).
 
-## 3. Demand source and imputation metadata
+## Demand source and imputation metadata
 
 `demand_source` distribution:
 
@@ -67,7 +67,7 @@ Missing values are not automatically errors. The imputation-code column is mostl
 
 The codes mark categories of missing or anomalous demand observations. Their exact definitions come from the dataset documentation, not from the labels. The metadata is preserved in the cleaned layer.
 
-## 4. Time, calendar and daylight saving
+## Time, calendar and daylight saving
 
 - `day_of_week` uses **0 = Monday** through **6 = Sunday**. `is_weekend` is `True` for 5 and 6 and `False` for 0-4.
 - All hours 0-23 and all months 1-12 are present.
@@ -78,7 +78,7 @@ The codes mark categories of missing or anomalous demand observations. Their exa
 
 Use UTC as the stable key for joins, ordering and continuity; keep the local timestamp and the DST indicator for local-calendar analysis. Never compare `hour` with the UTC clock hour.
 
-## 5. Numeric ranges and informational flags
+## Numeric ranges and informational flags
 
 Observed minimum and maximum values:
 
@@ -104,7 +104,7 @@ The minimum reported demand (14 MWh) is far below the minimum of the other deman
 
 The flags are informational metadata, not quality failures. They are preserved so analysis can filter or compare imputed demand and preliminary weather.
 
-## 6. Recommended handling (adopted in Phase 3)
+## Recommended handling
 
 1. Keep the raw layer unchanged and create typed columns downstream.
 2. Parse UTC and local timestamps into timestamp types; use UTC as the stable hourly key.

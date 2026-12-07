@@ -1,147 +1,214 @@
-# California Electricity Demand & Weather Pipeline
+# California Electricity Demand, Weather and Forecasting
 
-An end-to-end data pipeline that downloads hourly California (CAISO) electricity demand and weather data, cleans and validates it, stores it in a PostgreSQL star schema, and runs the whole workflow on a schedule with Kestra.
+This repository contains a local data-engineering project for exploring hourly California electricity demand alongside weather and calendar data. The source is the [CAISO Hourly Demand + Population-Weighted Weather dataset on Kaggle](https://www.kaggle.com/datasets/arimancy/caiso-hourly-demand-weather), published under CC BY 4.0. The documented dataset has 98,968 hourly rows from July 2015 to October 2026, demand data from EIA-930/PUDL and the EIA API, and weather data for seven California cities.
 
-**Dataset:** [CAISO Hourly Demand + Population-Weighted Weather](https://www.kaggle.com/datasets/arimancy/caiso-hourly-demand-weather) (Kaggle, CC BY 4.0). 98,968 hourly rows, July 2015 to October 2026: demand from EIA-930 plus ERA5 weather for 7 California cities.
+The project downloads and preserves source CSVs, validates and transforms the data into a PostgreSQL warehouse, creates analytical SQL views, and orchestrates the pipeline with Kestra. It also includes a standalone demand-forecasting script and a Power BI dashboard.
 
-## How it works
+## Architecture
 
 ```text
-Kaggle CSV -> extract -> ingest -> clean -> load_warehouse -> quality_checks
-                           |         |            |                 |
-                       raw_data   clean_data       dw          SQL post-load
-                      (raw copy)  (staging)   (star schema)       checks
+Kaggle dataset
+      |
+      v
+Kestra flow: extract -> ingest -> clean + 19 Python checks
+      |                         |
+      |                         +--> clean_data.stg_caiso_clean
+      |                                  |
+      +--> raw CSV in Docker volume       v
+             |                    warehouse load + 34 SQL checks
+             v                           |
+        raw_data schema                  v
+                                  PostgreSQL dw schema
+                                  six analytical views
+                                    /            \
+                                   v              v
+                         forecast_demand.py   Power BI dashboard
 ```
 
-| Stage | What it does |
-|---|---|
-| `extract` | Downloads the dataset from Kaggle and keeps the original CSV, untouched, in timestamped raw storage. |
-| `ingest` | Loads the CSV into `raw_data.raw_caiso_hourly` and records every attempt in `raw_data.ingestion_log`. A file whose SHA-256 was already loaded is skipped. |
-| `clean` | Cleans the latest successful raw batch and runs 19 pre-load checks (Python). Nothing is written if a check fails. |
-| `load_warehouse` | Rebuilds the star schema (`dw`) and the analytical views in one transaction and runs 34 SQL post-load checks. It commits only if all of them pass. |
-| `quality_checks` | Re-runs the SQL checks against what is actually committed in `dw`. |
+Kestra stores its extracted CSVs in a Docker volume. The optional command-line `ingest` service instead writes to the host folder `data/raw/`. The command-line `clean` service runs the complete clean-and-load pipeline without Kestra.
 
-If any stage fails, the later stages do not run and the warehouse keeps its last good data. Details: [DATA_QUALITY.md](DATA_QUALITY.md).
+The Kestra flow runs `extract`, `ingest`, `clean`, `load_warehouse`, and `quality_checks` in order, then logs success. A failure stops downstream tasks. It is also scheduled daily at 06:00 Africa/Cairo.
 
-## Services
+## Components
 
-All services are defined in `docker-compose.yml`.
-
-| Service | Purpose | Where |
+| Component | What it does | Location, URL and login |
 |---|---|---|
-| `postgres` | Analytical database (raw, clean and warehouse schemas) | `localhost:5432` |
-| `pgadmin` | Database browser | http://localhost:8080 |
-| `kestra` | Workflow orchestration (UI, scheduler, flow runner) | http://localhost:8085 |
-| `kestra_db` | Kestra's own metadata database | internal |
-| `pipeline-image` | Builds the `de-pipeline:latest` image that every Kestra task runs in, then exits | internal |
-| `ingest`, `clean` | Optional one-off jobs for running a stage without Kestra | on demand |
+| `postgres` | Stores raw, clean and warehouse schemas. | Compose service; host port `5432`, database endpoint `localhost:5432`; no browser UI. |
+| `pgadmin` | Database browser and SQL query UI. | Compose service; http://localhost:8080. Login: `PGADMIN_EMAIL` / `PGADMIN_PASSWORD` from `.env`. Register the database using host `postgres`, port `5432`, and `POSTGRES_*` credentials. |
+| `kestra` | Runs, schedules and exposes the pipeline UI. | Compose service; UI at http://localhost:8085 by default (`KESTRA_PORT` can change it). Login: `KESTRA_ADMIN_EMAIL` / `KESTRA_ADMIN_PASSWORD` from `.env`. |
+| `kestra_db` | Stores Kestra metadata, separate from the analytical database. | Compose service; internal only, no published port or UI. |
+| `pipeline-image` | Builds `de-pipeline:latest`, the image used by Kestra tasks and one-off Python services; exits after building. | Compose service; no UI or published port. |
+| `ingest` | Downloads the Kaggle source and loads it to the raw database schema. | Compose service with a profile; run with `docker compose run`. No UI or published port. |
+| `clean` | Runs the command-line clean, checks and warehouse load. | Compose service with a profile; run with `docker compose run`. No UI or published port. |
+| Kestra flow | Orchestrates five pipeline stages, failure handling, a demo input and a daily schedule. | [flows/caiso_pipeline.yaml](flows/caiso_pipeline.yaml), flow `de_project` / `caiso_pipeline`. |
+| Extract and ingest scripts | Download the Kaggle CSV, fingerprint it, load raw rows and record each ingestion attempt. | [extract.py](scripts/extract.py), [ingest.py](scripts/ingest.py), [load_raw.py](scripts/load_raw.py); called by Kestra stages and the Compose ingestion service. |
+| Cleaning and quality scripts | Type and clean a batch, run 19 Python pre-load checks and 34 SQL post-load checks, and coordinate the command-line pipeline. | [clean.py](scripts/clean.py), [preload_checks.py](scripts/preload_checks.py), [run_quality.py](scripts/run_quality.py), [run_pipeline.py](scripts/run_pipeline.py), [stages.py](scripts/stages.py). |
+| Demo and support scripts | Provide isolated quality-failure demos, shared logging/types, and Kestra secret generation. | [demo_preload_fail.py](scripts/demo_preload_fail.py), [demo_quality_fail.py](scripts/demo_quality_fail.py), [dq_common.py](scripts/dq_common.py), [logging_config.py](scripts/logging_config.py), [make_kestra_secrets.sh](scripts/make_kestra_secrets.sh). |
+| Forecast model | Compares an hour/weekend mean baseline with a histogram gradient-boosting regressor; writes metrics, predictions, feature importance and plots. It is standalone, not run by Kestra. | [forecast_demand.py](scripts/forecast_demand.py); reads the warehouse and writes to `forecast_output/`. Requires the additional Python packages listed under “Run everything.” |
+| SQL resources | Raw schema, warehouse schema/load, six analytical views, quality checks, and manual inspection/profiling queries. | [sql/](sql/). `01_raw_schema.sql`, `04_schema_dw.sql`, `05_load_dw.sql`, `06_views_q1.sql`–`08_views_q3.sql`, and `quality_checks.sql` are run by the pipeline; `02_raw_proof.sql`, `03_profile_raw.sql`, `09_idempotency_counts.sql`, and `10_inspect_warehouse.sql` are manual queries. |
+| Power BI dashboard | Three-page dashboard using the six warehouse views. The `.pbix` is a desktop file, not a Compose service. | [DE_Project_Dashboard.pbix](docs/dashboard/DE_Project_Dashboard.pbix). Open in Power BI Desktop; data source is PostgreSQL at `localhost:5432`, database `POSTGRES_DB`, login `POSTGRES_USER` / `POSTGRES_PASSWORD` from `.env`. |
 
-## Run it
+The pipeline image is built from [scripts/Dockerfile](scripts/Dockerfile) and [scripts/requirements.txt](scripts/requirements.txt).
 
-You need Docker with Compose v2, Git, and a Kaggle account with an API token (Kaggle **Settings -> API**).
+## Run everything
+
+Requirements: Git, Docker with Compose v2, a Kaggle account/API token, Python 3, and Power BI Desktop for the dashboard. The secrets script also requires `openssl`.
+
+1. Clone the repository and create the local environment file:
+
+   ```bash
+   git clone https://github.com/z3yad30/DE_Project.git
+   cd DE_Project
+   cp .env.example .env
+   ```
+
+2. Edit `.env`. Set `KAGGLE_USERNAME` and `KAGGLE_KEY`; replace the example values for `POSTGRES_PASSWORD`, `PGADMIN_PASSWORD`, `KESTRA_ADMIN_PASSWORD`, and `KESTRA_DB_PASSWORD`. Keep the credentials private. The Kestra admin password must be at least eight characters and include upper-case, lower-case, and a digit.
+
+3. Generate the base64 Kestra secrets from the plain Kaggle and PostgreSQL values in `.env`:
+
+   ```bash
+   ./scripts/make_kestra_secrets.sh
+   ```
+
+4. Start the stack and build the pipeline image:
+
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   ```
+
+   Wait until `postgres` is healthy and `kestra` is running. The `pipeline_image_build` container exiting with code 0 is expected. `ingest` and `clean` are on-demand services and are not started here.
+
+5. Run the normal Kestra flow. Open http://localhost:8085, sign in with `KESTRA_ADMIN_EMAIL` and `KESTRA_ADMIN_PASSWORD`, open `de_project` / `caiso_pipeline`, and press **Execute**. Wait for `extract`, `ingest`, `clean`, `load_warehouse`, `quality_checks`, and `success` to finish.
+
+6. To demonstrate failure handling, execute the same flow with input `inject_failure` set to `true`. The `clean` task runs the pre-load negative-demand demo and fails; the error handler logs the failure and downstream load/check tasks do not run. The equivalent standalone demonstration is:
+
+   ```bash
+   docker compose run --rm clean python scripts/demo_preload_fail.py --case negative_demand
+   ```
+
+   This demonstration intentionally exits with code 1 and does not write the injected value to staging or the warehouse.
+
+7. Verify the warehouse. Run these commands from the repository root; the first loads the `.env` variables into the shell:
+
+   ```bash
+   set -a; . ./.env; set +a
+   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/10_inspect_warehouse.sql
+   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/09_idempotency_counts.sql
+   ```
+
+   The inspection query compares the latest successful raw batch, staging and warehouse counts. The idempotency query reports counts, duplicate checks and a content fingerprint. The documented real dataset has 98,968 hourly rows and 692,776 city-temperature rows; counts can change if the source dataset changes.
+
+8. Run the standalone forecast. Its dependencies are not all in `scripts/requirements.txt`, so install the listed pipeline requirements plus the forecast-specific packages in a virtual environment:
+
+   ```bash
+   python3 -m venv .venv
+   . .venv/bin/activate
+   python -m pip install -r scripts/requirements.txt python-dotenv matplotlib numpy scikit-learn
+   set -a; . ./.env; set +a
+   python scripts/forecast_demand.py
+   ```
+
+   It requires `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD`. `POSTGRES_HOST` defaults to `localhost` and `POSTGRES_PORT` to `5432`. The warehouse must already be loaded. Output is created under `forecast_output/` in the current directory.
+
+9. Open `docs/dashboard/DE_Project_Dashboard.pbix` in Power BI Desktop. If needed, use **Transform data → Data source settings** to set server `localhost:5432`, database from `POSTGRES_DB`, and credentials from `POSTGRES_USER` / `POSTGRES_PASSWORD`; then refresh. Power BI Desktop is separate from the Docker stack.
+
+### Optional command-line pipeline
+
+These are alternatives to running the full flow in Kestra:
 
 ```bash
-git clone https://github.com/z3yad30/DE_Project.git
-cd DE_Project
-cp .env.example .env              # then set KAGGLE_USERNAME and KAGGLE_KEY (and change the passwords)
-./scripts/make_kestra_secrets.sh  # writes the base64 SECRET_* values Kestra reads
-docker compose up -d --build
+docker compose run --rm ingest
+docker compose run --rm --build clean
 ```
 
-Then open http://localhost:8085, sign in with `KESTRA_ADMIN_EMAIL` / `KESTRA_ADMIN_PASSWORD` from `.env`, open flow `de_project` / `caiso_pipeline` and press **Execute**. The flow also runs by itself every day at 06:00 (Africa/Cairo).
+The first runs extraction and ingestion, writing CSV files under `data/raw/`. The second runs the full command-line clean, preload checks, staging refresh, warehouse load and post-load checks.
 
-- **Failure demo:** execute the flow with the input `inject_failure = true`. The `clean` task fails, `pipeline_failed` runs, and `load_warehouse` and `quality_checks` are not executed.
-- **Without Kestra:** `docker compose run --rm ingest` and `docker compose run --rm --build clean` run ingestion and the clean/load/check pipeline from the command line.
-- **After editing a file in `flows/` or the `SECRET_*` values:** run `docker compose up -d --force-recreate kestra`.
+## Troubleshooting
 
-## Check the result
+- Kaggle returns 401, 403 or 404: check `KAGGLE_USERNAME`, `KAGGLE_KEY`, `KAGGLE_DATASET`, and dataset access in `.env`.
+- Kestra reports a missing or empty secret: rerun `./scripts/make_kestra_secrets.sh`, then `docker compose up -d --force-recreate kestra`.
+- PostgreSQL connection is refused: wait for `postgres` to become healthy. Use `postgres` as the host from containers and `localhost` from host tools.
+- Power BI prompts for a PostgreSQL provider: install the prompted provider and restart Power BI Desktop.
 
-```bash
-set -a; . ./.env; set +a
-docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/09_idempotency_counts.sql
-```
-
-On the real dataset this prints 98,968 rows in `fact_demand`, 98,968 x 7 cities = 692,776 rows in `fact_city_temperature`, and zero duplicates. Run the flow again and the numbers do not change; `raw_data.ingestion_log` only gains a `SKIPPED` row. You can also browse the data in pgAdmin (register a server with host `postgres`, port `5432`, and the credentials from `.env`).
-
-## Dashboard
-
-A 3-page Power BI dashboard (one page per analytical question) reads the six `dw` views. File: `docs/phase6/DE_Project_Dashboard.pbix`; slides: `docs/phase6/DE_Project_Presentation.pptx`; screenshots: `docs/phase6/ScreenShots/`. To open it, install Power BI Desktop (Windows), connect to PostgreSQL at `localhost:5432` with the credentials from `.env` and refresh. Details and key findings: [docs/phase6_notes.md](docs/phase6_notes.md).
-
-- Follow [Run the dashboard on your own machine](docs/phase6_notes.md#run-the-dashboard-on-your-own-machine) for clone setup and data-load verification.
-- The guide covers the Power BI PostgreSQL connection, refresh, and troubleshooting.
-- Run its reconciliation SQL and compare the results with the linked reconciliation table.
+For detailed command-specific fixes, see [OPERATIONS.md](OPERATIONS.md#5-troubleshooting).
 
 ## Analytical questions
 
-1. **Temperature effect:** how does temperature affect hourly demand, and at what temperature does demand start to rise fast?
-2. **Solar and the daily load shape:** how has the midday demand dip changed from 2015 to 2026 in each season, and how do sunshine and cloud cover relate to it?
-3. **Calendar and cities:** how do hour of day, weekends and holidays affect peak demand, and which of the 7 cities' temperatures explains demand best?
-
-The six views that answer them are in `sql/06_views_q1.sql`, `sql/07_views_q2.sql` and `sql/08_views_q3.sql`.
+1. How does temperature relate to hourly demand, and where does demand begin to rise quickly?
+2. How does the daily load shape and midday demand dip vary by year and season, and how do solar radiation and cloud cover relate?
+3. How do hour, weekends and holidays relate to demand peaks, and which of seven city temperatures has the strongest demand correlation?
 
 ## Data model
 
-- `raw_data`: untouched source values as text, plus batch metadata (`raw_caiso_hourly`, `ingestion_log`).
-- `clean_data`: typed, validated staging table (`stg_caiso_clean`).
-- `dw`: star schema with `dim_datetime`, `dim_city`, `dim_holiday`, `fact_demand`, `fact_weather_weighted` and `fact_city_temperature`. See `docs/er_diagram.md`.
+- `raw_data.raw_caiso_hourly` preserves source columns as text; `raw_data.ingestion_log` records ingestion attempts.
+- `clean_data.stg_caiso_clean` holds the typed, validated staging batch.
+- `dw` contains `dim_datetime`, `dim_holiday`, `dim_city`, `fact_demand`, `fact_weather_weighted`, and `fact_city_temperature`.
+- The six analytical views are created from the warehouse tables by the pipeline. See the [ER diagram](docs/er_diagram.md) and [cleaning and warehouse notes](docs/cleaning-and-warehouse.md).
 
-## Re-running is safe (idempotency)
+## Idempotency and data quality
 
-- **Raw layer:** a file whose SHA-256 was already loaded is logged as `SKIPPED`, and the duplicate download is deleted when an identical copy is already in the raw folder. A genuinely new file is appended as a new batch.
-- **Warehouse:** staging and `dw` are rebuilt with `TRUNCATE` + `INSERT` from exactly one batch inside one transaction, so the result does not depend on how many times the flow ran.
-- **Constraints and checks:** primary keys and the post-load checks fail the run if a duplicate ever appears.
+Ingestion compares a CSV’s SHA-256 with successful ingestion history. An unchanged file is logged as `SKIPPED` instead of being loaded again. Cleaning selects the latest successful batch; the warehouse is rebuilt from that batch in a transaction. The post-load checks gate the warehouse commit, and Kestra runs them again against the committed warehouse in a separate task.
 
-The full explanation and the measured evidence are in [docs/phase5_notes.md](docs/phase5_notes.md).
+The pipeline runs 19 Python pre-load checks and 34 SQL post-load checks. They cover required columns and types, row counts, timestamps, demand and weather ranges, null thresholds, keys, foreign keys, and raw-to-warehouse reconciliation. Failure handling and thresholds are documented in [DATA_QUALITY.md](DATA_QUALITY.md).
 
 ## Repository layout
 
 ```text
-flows/      Kestra flow (caiso_pipeline.yaml)
-scripts/    Python: extract, ingest, clean, quality checks, stage runner, Dockerfile
-sql/        Schemas, warehouse load, analytical views, quality checks
-docs/       Phase notes, demo runbook, ER diagram, architecture image, evidence
-docs/phase6/  Power BI dashboard (.pbix), presentation, dashboard screenshots
-docker-compose.yml, .env.example
+.
+├── .dockerignore
+├── .env.example
+├── .gitattributes
+├── .gitignore
+├── data/raw/                 Local raw CSVs from command-line ingestion (ignored by Git)
+├── docs/
+│   ├── evidence/              Quality evidence and Kestra execution screenshots
+│   ├── dashboard/              Power BI dashboard, presentation and screenshots
+│   ├── DEMO.md                Live demonstration runbook
+│   ├── Project_Proposal_CAISO_Demand_Weather.pdf
+│   ├── er_diagram.md
+│   ├── er_diagram.png
+│   ├── ingestion-and-profiling.md
+│   ├── profiling-results.md
+│   ├── cleaning-and-warehouse.md
+│   ├── orchestration-and-idempotency.md
+│   └── dashboard.md
+├── flows/caiso_pipeline.yaml  Kestra pipeline
+├── scripts/                   Pipeline, quality, demo and forecast scripts
+├── sql/                       Schemas, warehouse load, views and checks
+├── docker-compose.yml
+├── DATA_QUALITY.md
+├── OPERATIONS.md
+└── PROJECT_GUIDE.md
 ```
 
-## More documentation
+`data/` and `.env` are ignored local files; a fresh clone does not include them. `docs/logs/`, when present locally, is also ignored.
 
-- [PROJECT_GUIDE.md](PROJECT_GUIDE.md): start here to understand the project: concepts, architecture, services, every pipeline stage, data model, how to read the output, file inventory.
-- [OPERATIONS.md](OPERATIONS.md): command reference, ways to inspect the data, troubleshooting.
-- [docs/DEMO.md](docs/DEMO.md): live-demo runbook and likely questions.
-- [DATA_QUALITY.md](DATA_QUALITY.md): validation rules, thresholds and failure handling.
-- [docs/phase2_notes.md](docs/phase2_notes.md) and [docs/phase2_profiling_details.md](docs/phase2_profiling_details.md): ingestion and raw-data profiling findings.
-- [docs/phase3_notes.md](docs/phase3_notes.md): cleaning decisions, warehouse design, analytical views.
-- [docs/phase5_notes.md](docs/phase5_notes.md): Kestra flow, idempotency, limitations.
-- [docs/phase6_notes.md](docs/phase6_notes.md): dashboard, insights, reconciliation, final checklist.
+## Documentation
 
-## Project status
-
-| Phase | Scope | Status |
-|---|---|---|
-| 1 | Proposal, dataset, Docker + PostgreSQL + pgAdmin | Done |
-| 2 | Ingestion and raw storage | Done |
-| 3 | Cleaning, star schema, SQL views | Done |
-| 4 | Data quality checks | Done (delivered with Phase 3) |
-| 5 | Kestra orchestration and idempotency | Done: flow run on the real dataset, failure demo and idempotent re-run verified. Kestra UI screenshots still to be added. |
-| 6 | Dashboard, final documentation, demo | Done: Power BI dashboard (3 pages), slides and notes in `docs/phase6/`, see [docs/phase6_notes.md](docs/phase6_notes.md) |
-
-The architecture image `docs/architecture_phase2.png` shows the Phase 2 implementation; see `docs/phase6_notes.md` for the final-diagram item.
+- [Project guide](PROJECT_GUIDE.md): architecture, stages, configuration and file inventory.
+- [Operations reference](OPERATIONS.md): commands, SQL inspection and troubleshooting.
+- [Data quality](DATA_QUALITY.md): rules, thresholds and failure behavior.
+- [Demo runbook](docs/DEMO.md): walkthrough and demonstrations.
+- [Ingestion and raw data profiling](docs/ingestion-and-profiling.md) and [detailed profiling results](docs/profiling-results.md).
+- [Cleaning, warehouse and analytical view notes](docs/cleaning-and-warehouse.md).
+- [Kestra orchestration and idempotency notes](docs/orchestration-and-idempotency.md).
+- [Dashboard, reconciliation and findings](docs/dashboard.md).
 
 ## Team
 
-| Name | Contributions (Phases 1-3; add Phases 4-6) |
+| Name | GitHub |
 |---|---|
-| Hisham Wael Hosny | Dataset description and data dictionary, raw data profiling, pre-load checks, Q2 views |
-| Zeyad Mohamed | Docker and Compose setup (PostgreSQL, pgAdmin), GitHub repo, pipeline runner, Q1 views, README |
-| Mohamed Mostafa | Architecture diagram, logging and ingest entry point, post-load SQL checks, failure demos, `DATA_QUALITY.md` |
-| Basel Tamer Fathy | Star-schema design, raw schema and loader, warehouse DDL and load SQL, ER diagram |
-| Fatma Shrief | Dataset selection, proposal and analytical questions, Kaggle extraction, Python cleaning module, Q3 views |
+| Hisham Wael Hosny | [hosnywael123-netizen](https://github.com/hosnywael123-netizen) |
+| Zeyad Mohamed | [z3yad30](https://github.com/z3yad30) |
+| Mohamed Mostafa | [BLNose](https://github.com/BLNose) |
+| Basel Tamer Fathy | [basselltamerr14](https://github.com/basselltamerr14) |
+| Fatma Shrief | [Fatma-Shrief-219](https://github.com/Fatma-Shrief-219) |
 
 ## AI usage
 
-AI assistants (Claude, ChatGPT) were used to help write and debug parts of the code, SQL and documentation. The team ran and checked the results reported here, and every member is expected to be able to explain the architecture and the design decisions.
+AI assistants (Claude and ChatGPT) were used to help write and debug parts of the code, SQL, and documentation. The team reviewed and checked the reported results and is responsible for understanding the implementation.
 
 ## Security
 
-Credentials live only in the local `.env`, which is git-ignored; `.env.example` contains placeholders. Kestra secrets are base64-encoded, not encrypted, and the Kestra container runs as root with the Docker socket mounted so it can start task containers. That is acceptable for a local course project, not for production.
+Keep credentials in the local `.env`, which is git-ignored; `.env.example` contains placeholders. Kestra secrets are base64-encoded, not encrypted. The local Kestra container runs as root and has the Docker socket mounted so its Docker task runner can start task containers. These choices are for a local course project, not a production deployment.

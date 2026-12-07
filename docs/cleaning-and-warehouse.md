@@ -1,20 +1,18 @@
-# Phase 3 Notes: Cleaning, Relational Model, SQL Analytics and Data Quality
+# Cleaning, Warehouse and Analytical SQL
 
-How the pipeline fits together is in the [Project Guide](../PROJECT_GUIDE.md); this file records the Phase 3 decisions, the reasons for them and the evidence.
+The [Project Guide](../PROJECT_GUIDE.md) describes the current pipeline. This document records cleaning decisions, warehouse design, analytical views and measured results.
 
-## 1. Scope and coverage
+## Pipeline behavior
 
-Phase 3 combines cleaning, relational modeling, analytical SQL and automated data quality. The roadmap labels data quality as Phase 4, but the supplied Phase 3 brief includes pre-load and post-load checks, so they were delivered here.
-
-| Brief requirement | Implementation and evidence |
+| Behavior | Implementation |
 |---|---|
-| Clean typed data without changing raw data; handle missing values and duplicates; validate required columns and row counts before loading. | `scripts/clean.py` reads one successful raw batch, converts values to typed columns, preserves missing values, removes exact duplicate rows and rejects conflicting UTC timestamps. `scripts/preload_checks.py` checks columns, types and the raw-to-clean row count before writing. Raw rows stay in `raw_data`. |
-| Design relational tables with keys and constraints, and load reproducibly. | `sql/04_schema_dw.sql` defines the dimensions and facts; `sql/05_load_dw.sql` refreshes them in a fixed order with the UTC timestamp as the stable source key. See section 3 and [er_diagram.md](er_diagram.md). |
-| Use JOINs and analytical views for the project questions. | `sql/06_views_q1.sql`, `sql/07_views_q2.sql`, `sql/08_views_q3.sql` create six views. Join keys and reasons are in section 4. |
-| Run post-load SQL checks and stop on failure. | 19 pre-load checks (`scripts/preload_checks.py`) and 34 post-load checks (`sql/quality_checks.sql` via `scripts/run_quality.py`). The pipeline runs the post-load checks in the same transaction as the warehouse load, rolls back on failure, skips later stages and exits non-zero. |
-| Demonstrate passing and failing cases; document rules, counts, schema and behavior. | [DATA_QUALITY.md](../DATA_QUALITY.md), [DEMO.md](DEMO.md), `docs/evidence/quality_pass.txt` and the four `docs/evidence/quality_fail_*.txt` files. Demos: `scripts/demo_preload_fail.py` (in memory) and `scripts/demo_quality_fail.py` (isolated `dw_test`). |
+| Cleaning and validation | `scripts/clean.py` reads one successful raw batch, converts values to typed columns, preserves missing values, removes exact duplicate rows and rejects conflicting UTC timestamps. `scripts/preload_checks.py` checks columns, types and the raw-to-clean row count before writing. Raw rows stay in `raw_data`. |
+| Warehouse model and refresh | `sql/04_schema_dw.sql` defines dimensions and facts; `sql/05_load_dw.sql` refreshes them in a fixed order with UTC timestamps as the stable source key. See [er_diagram.md](er_diagram.md). |
+| Analytical views | `sql/06_views_q1.sql`, `sql/07_views_q2.sql`, and `sql/08_views_q3.sql` create six views. |
+| Quality gates | `scripts/preload_checks.py` runs 19 pre-load checks; `scripts/run_quality.py` runs 34 post-load checks from `sql/quality_checks.sql`. The command-line runner uses one transaction for selection, cleaning, staging and warehouse load. Kestra commits staging in `clean`, then runs the warehouse refresh and its post-load gate in a separate transaction. |
+| Demonstrations and evidence | [DATA_QUALITY.md](../DATA_QUALITY.md), [DEMO.md](DEMO.md), `docs/evidence/quality_pass.txt`, and the four `docs/evidence/quality_fail_*.txt` files document the checks and isolated failure demos. |
 
-## 2. Cleaning
+## Cleaning
 
 ### Behavior and validation boundary
 
@@ -24,22 +22,22 @@ Phase 3 combines cleaning, relational modeling, analytical SQL and automated dat
 - Exact duplicate rows are removed. A repeated UTC timestamp with conflicting content is rejected, never silently resolved by picking one row.
 - Unparseable values, invalid booleans, invalid required demand and inconsistent timestamps raise errors or fail the pre-load checks. **Invalid values are rejected, not repaired**: no field-specific repair rules are implemented.
 
-### Decisions
+### Cleaning decisions
 
-The profiling values are from batch `48e7a1d23f5a` (see [phase2_profiling_details.md](phase2_profiling_details.md), section numbers in brackets). The 2026-11-23 cleaning run used batch `095e328d2e34` (`caiso_hourly_20261116T194242Z.csv`).
+The profiling values are from batch `48e7a1d23f5a` (see [profiling-results.md](profiling-results.md)). A recorded cleaning run used batch `095e328d2e34` (`caiso_hourly_20261116T194242Z.csv`).
 
 | Issue found in profiling | Decision | Before -> after |
 |---|---|---|
-| 35 raw source columns are TEXT | Parse timestamps, numbers, booleans and local calendar integers into typed values in clean staging; raw stays unchanged. | 35 TEXT columns -> typed values ([phase2_notes.md](phase2_notes.md#2-where-and-how-raw-data-is-stored)) |
-| Imputation-code NULLs | Keep NULLs; do not infer missing demand from the code field. | 98,397 -> 98,397 NULLs (section 2) |
-| `demand_imputed_pudl_mwh` NULLs | Keep NULLs; do not impute in cleaning. | 928 -> 928 NULLs (section 2) |
-| `demand_reported_mwh` NULLs | Keep NULLs; do not impute in cleaning. | 426 -> 426 NULLs (section 2) |
-| `hdd_65_daily` / `cdd_65_daily` NULLs | Keep NULLs; do not impute in cleaning. | 40 / 40 -> 40 / 40 NULLs (section 2) |
-| `hour` differs from the UTC clock but matches the local clock | Treat `hour` as local hour; use the UTC timestamp as the stable time key. | 98,968 UTC-hour mismatches; 0 local-hour mismatches (section 1) |
-| `demand_reported_mwh` has a low minimum | Keep the 14 MWh observation and flag it; do not filter it. | 14 MWh vs. 14,372 MWh minimum in the other demand fields (section 5) |
-| Duplicate UTC timestamps | Reject conflicting duplicate keys; none were profiled. | 0 duplicate groups (section 1) |
-| Partial first/last local dates and DST-length dates | Preserve source coverage; do not pad partial or 23/25-hour dates. | Edge dates: 23 and 17 rows; DST dates: 11 with 23 and 11 with 25 rows (section 4) |
-| Imputation and preliminary-weather flags | Keep the flags as metadata; do not treat them as failures. | 571 imputed-demand flags; 1,947 preliminary-weather flags (section 5) |
+| 35 raw source columns are TEXT | Parse timestamps, numbers, booleans and local calendar integers into typed values in clean staging; raw stays unchanged. | 35 TEXT columns -> typed values ([ingestion-and-profiling.md](ingestion-and-profiling.md#raw-storage)) |
+| Imputation-code NULLs | Keep NULLs; do not infer missing demand from the code field. | 98,397 -> 98,397 NULLs ([missing values](profiling-results.md#missing-values)) |
+| `demand_imputed_pudl_mwh` NULLs | Keep NULLs; do not impute in cleaning. | 928 -> 928 NULLs ([missing values](profiling-results.md#missing-values)) |
+| `demand_reported_mwh` NULLs | Keep NULLs; do not impute in cleaning. | 426 -> 426 NULLs ([missing values](profiling-results.md#missing-values)) |
+| `hdd_65_daily` / `cdd_65_daily` NULLs | Keep NULLs; do not impute in cleaning. | 40 / 40 -> 40 / 40 NULLs ([missing values](profiling-results.md#missing-values)) |
+| `hour` differs from the UTC clock but matches the local clock | Treat `hour` as local hour; use the UTC timestamp as the stable time key. | 98,968 UTC-hour mismatches; 0 local-hour mismatches ([profiling checks](profiling-results.md#summary-of-checks)) |
+| `demand_reported_mwh` has a low minimum | Keep the 14 MWh observation and flag it; do not filter it. | 14 MWh vs. 14,372 MWh minimum in the other demand fields ([numeric ranges](profiling-results.md#numeric-ranges-and-informational-flags)) |
+| Duplicate UTC timestamps | Reject conflicting duplicate keys; none were profiled. | 0 duplicate groups ([profiling checks](profiling-results.md#summary-of-checks)) |
+| Partial first/last local dates and DST-length dates | Preserve source coverage; do not pad partial or 23/25-hour dates. | Edge dates: 23 and 17 rows; DST dates: 11 with 23 and 11 with 25 rows ([time and calendar](profiling-results.md#time-calendar-and-daylight-saving)) |
+| Imputation and preliminary-weather flags | Keep the flags as metadata; do not treat them as failures. | 571 imputed-demand flags; 1,947 preliminary-weather flags ([informational flags](profiling-results.md#numeric-ranges-and-informational-flags)) |
 
 ### Row counts
 
@@ -67,7 +65,7 @@ WHERE demand_reported_mwh = 14
 ORDER BY datetime_utc;
 ```
 
-## 3. Warehouse design
+## Warehouse design
 
 The warehouse is a star schema. `dim_datetime`, `dim_holiday` and `dim_city` hold reusable descriptions; the fact tables hold numeric measures at explicit grains. This separates grouping attributes from measures and lets the hourly facts share one time dimension.
 
@@ -83,7 +81,7 @@ The warehouse is a star schema. `dim_datetime`, `dim_holiday` and `dim_city` hol
 
 The entity relationship diagram is in [er_diagram.md](er_diagram.md) ([PNG](er_diagram.png)).
 
-## 4. Analytical views
+## Analytical views
 
 The sample results below were queried on 2026-11-23 against batch `095e328d2e34` (98,968 rows, loaded from an existing CSV). The six views returned 21, 21, 1,128, 47, 96 and 7 rows in the order Q1 bins, Q1 slope, Q2 load shape, Q2 dip, Q3 peaks, Q3 correlation.
 
@@ -167,13 +165,13 @@ SELECT * FROM dw.v_q2_midday_dip ORDER BY year, season LIMIT 5;
 | 1 | Los Angeles | 0.6147983765193059 | 4 |
 | 3 | San Diego | 0.5899700863232348 | 5 |
 
-## 5. Quality checks and evidence boundaries
+## Quality checks and evidence boundaries
 
 - The 19 pre-load checks cover required columns, dtypes, row-count equality, UTC timestamp presence and uniqueness, positive demand, null-share thresholds and calendar/weather ranges. They run before staging is written.
 - The 34 post-load checks cover primary-key uniqueness, foreign-key integrity, null thresholds, ranges, presence of the source batch, raw-to-clean-to-warehouse count reconciliation, seven cities and seven city-temperature rows per clean hour. The full rule list is in [DATA_QUALITY.md](../DATA_QUALITY.md).
 - A pre-load injected negative demand is exercised in memory, before staging. Post-load failure cases corrupt only `dw_test`, an unconstrained copy, so the real `dw` tables are never modified.
 - The stored evidence files come from an isolated two-row warehouse fixture. They demonstrate pass/fail behavior; they are not proof that those captured runs used the 98,968 project rows.
 
-## 6. Verification run (2026-11-23)
+## Recorded verification
 
-`docker compose run --rm clean` completed against the existing raw batch `095e328d2e34`: 98,968 rows before and after cleaning, 19 pre-load and 34 post-load checks passed, and the warehouse held 98,968 datetime, demand and weighted-weather rows plus 692,776 city-temperature rows. All three view scripts were applied and the six views returned rows. The pre-load and post-load negative-demand demos each detected the injected value and exited with code 1; the post-load demo removed `dw_test`, and a follow-up run confirmed the real warehouse still passed all 34 checks. This used an already-ingested batch; no new Kaggle download was performed. The Kestra runs on the real dataset are documented in [phase5_notes.md](phase5_notes.md).
+`docker compose run --rm clean` completed against the existing raw batch `095e328d2e34`: 98,968 rows before and after cleaning, 19 pre-load and 34 post-load checks passed, and the warehouse held 98,968 datetime, demand and weighted-weather rows plus 692,776 city-temperature rows. All three view scripts were applied and the six views returned rows. The pre-load and post-load negative-demand demos each detected the injected value and exited with code 1; the post-load demo removed `dw_test`, and a follow-up run confirmed the warehouse still passed all 34 checks. This used an already-ingested batch; no new Kaggle download was performed. Recorded Kestra behavior is described in [orchestration-and-idempotency.md](orchestration-and-idempotency.md).

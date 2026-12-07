@@ -8,6 +8,7 @@
 
 # Data files (raw and processed data stay out of Git)
 data/
+forecast_output/
 *.csv
 *.parquet
 *.zip
