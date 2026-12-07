@@ -1,6 +1,6 @@
 # Operations Reference
 
-Commands and fixes. For what the project is and how it works, read the [Project Guide](PROJECT_GUIDE.md); for the first run, the [README](README.md).
+Commands and fixes. For what the project is and how it works, read the [Project Guide](PROJECT_GUIDE.md); for the first run, follow [Run everything](README.md#run-everything).
 
 **Contents:** [1. Before you start](#1-before-you-start) | [2. Command reference](#2-command-reference) | [3. Inspect the data](#3-inspect-the-data) | [4. Re-runs and manual loads](#4-re-runs-and-manual-loads) | [5. Troubleshooting](#5-troubleshooting)
 
@@ -42,7 +42,7 @@ psql_db() { docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRE
 | `docker compose run --rm clean` | Same, without rebuilding. | Same. |
 | `docker compose run --rm clean python scripts/stages.py <stage>` | One stage (`clean`, `load`, `quality`), exactly as Kestra runs it. | `STAGE OK`, or `STAGE FAILED` with the error. |
 
-`extract` and `ingest` also need the raw folder and the Kaggle variables, so use `docker compose run --rm ingest` for them. To run the whole flow, use Kestra (README, [Run it](README.md#run-it)).
+`extract` and `ingest` also need the raw folder and the Kaggle variables, so use `docker compose run --rm ingest` for them. To run the whole flow, use Kestra (see [Run everything](README.md#run-everything)).
 
 ### Quality checks and failure demos
 
@@ -61,7 +61,7 @@ Run each with `psql_db < sql/<file>` (helper above) or the full `docker compose 
 | File | Purpose |
 |---|---|
 | `02_raw_proof.sql` | Raw layer: totals, sample rows, batches, recent log rows, column types. Read-only. |
-| `03_profile_raw.sql` | Profiles the latest raw batch (see [phase2_profiling_details.md](docs/phase2_profiling_details.md)). Read-only. |
+| `03_profile_raw.sql` | Profiles the latest raw batch (see [profiling results](docs/profiling-results.md)). Read-only. |
 | `06_views_q1.sql`, `07_views_q2.sql`, `08_views_q3.sql` | (Re)create the six analytical views. The pipeline already does this on every load; run them by hand only after changing a view. |
 | `09_idempotency_counts.sql` | Table counts, duplicate checks and a content fingerprint. Run before and after a re-run to prove nothing changed. |
 | `10_inspect_warehouse.sql` | Raw, clean and warehouse row counts for the latest batch, and the warehouse primary and foreign keys. |
@@ -100,7 +100,7 @@ docker run --rm -v raw_files:/d alpine ls -l /d
 
 ## 4. Re-runs and manual loads
 
-Running the pipeline again on unchanged data is safe: ingestion logs `SKIPPED`, deletes the redundant download when an identical copy is already in the raw folder, and the warehouse is rebuilt to identical counts. How it works and the evidence: [phase5_notes.md](docs/phase5_notes.md#3-idempotency-mechanism).
+Running the pipeline again on unchanged data is safe: ingestion logs `SKIPPED`, deletes the redundant download when an identical copy is already in the raw folder, and the warehouse is rebuilt to identical counts. Kestra raw files live in the `raw_files` Docker volume; command-line ingestion files live under `data/raw/`. See [orchestration and idempotency](docs/orchestration-and-idempotency.md#idempotency-mechanism).
 
 Two things bypass that protection, on purpose:
 

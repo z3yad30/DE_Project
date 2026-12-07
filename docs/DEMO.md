@@ -9,7 +9,7 @@ One runbook for the whole project, in the order of the pipeline. Each step has t
 - Load the database settings in the terminal you will use: `set -a; . ./.env; set +a`.
 - Have Kestra (http://localhost:8085) and pgAdmin (http://localhost:8080) open in browser tabs.
 
-## Part 1: Start the stack and run the flow
+## Start the stack and run the flow
 
 1. **Start everything.** `docker compose up -d`, then `docker compose ps`.
    - *Say:* "PostgreSQL starts first; Kestra waits for its own database, the analytical database and the pipeline image. `ingest` and `clean` are on-demand services."
@@ -29,7 +29,7 @@ One runbook for the whole project, in the order of the pipeline. Each step has t
 
 5. **Mention the schedule.** The flow has a daily trigger at 06:00 Africa/Cairo (`flows/caiso_pipeline.yaml`).
 
-## Part 2: See the data
+## Inspect the data
 
 1. **Raw, clean and warehouse counts and keys.** `docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < sql/10_inspect_warehouse.sql` (or open the file in pgAdmin's Query Tool).
    - *Say:* "The latest successful raw batch, clean staging, the datetime dimension and the two hourly facts must have the same row count; city temperature has seven rows per hour."
@@ -45,7 +45,7 @@ One runbook for the whole project, in the order of the pipeline. Each step has t
 
 4. **In pgAdmin (optional).** Register the server (host `postgres`, port `5432`, credentials from `.env`) and browse **Schemas -> raw_data -> Tables -> raw_caiso_hourly -> View/Edit Data -> All Rows**. *Say:* "pgAdmin reaches the database by its service name, `postgres`."
 
-## Part 3: Analytical views
+## Analytical views
 
 The views are created by every warehouse load. Show each one:
 
@@ -59,15 +59,15 @@ docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c 'S
 ```
 
 - *Say:* "Q1 bins demand by 2 degC temperature and compares each bin with the previous one. Q2 compares the hourly load shape and measures the midday dip. Q3 groups peaks by hour, weekend and holiday and ranks each city's temperature correlation with demand."
-- *Expect:* every query returns rows; the first Q1 rows and the city ranking (Fresno first) are recorded in [phase3_notes.md](phase3_notes.md#4-analytical-views).
+- *Expect:* every query returns rows; the first Q1 rows and the city ranking (Fresno first) are recorded in [cleaning-and-warehouse.md](cleaning-and-warehouse.md#analytical-views).
 - In pgAdmin, run these one at a time in the Query Tool and read the **Data Output** tab.
 
-## Part 4: Quality failures from the command line
+## Quality failures from the command line
 
 These use the pipeline image and never modify the real warehouse.
 
 1. **Full pipeline, command-line version.** `docker compose run --rm --build clean`
-   - *Say:* "One connection and one transaction cover staging, the warehouse rebuild and both quality tiers; the warehouse commits only after every post-load check passes."
+   - *Say:* "The command-line runner wraps cleaning, staging and the warehouse rebuild in one transaction. In Kestra, staging commits after pre-load checks, then the warehouse rebuild and post-load checks run in a separate transaction; `quality_checks` independently verifies the committed warehouse."
    - *Expect:* a selected raw batch, equal before/after row counts, all checks `PASS`, `PIPELINE SUMMARY status=SUCCESS`. Running it a second time gives the same counts (a full refresh, not the SHA-256 skip that ingestion uses).
 
 2. **Pre-load failure.**
@@ -86,7 +86,7 @@ These use the pipeline image and never modify the real warehouse.
    - *Say:* "The demo copies the warehouse into `dw_test`, which has no constraints so defects can be injected, runs the same SQL checks and drops `dw_test` in a `finally` block."
    - *Expect:* the check fails, exit code 1, the log confirms `dw_test` was dropped. Other cases: `duplicate_pk`, `orphan_fk`, `null_spike`. Captured output: `docs/evidence/quality_pass.txt` and `docs/evidence/quality_fail_<case>.txt` (they come from a small isolated test warehouse, not the 98,968-row data).
 
-## Part 5: Command-line ingestion (optional)
+## Command-line ingestion (optional)
 
 1. **Run it.** `docker compose run --rm ingest`
    - *Say:* "A one-off container downloads the Kaggle archive, extracts the unchanged CSV, fingerprints it and loads new rows into the raw table."
@@ -103,13 +103,13 @@ These use the pipeline image and never modify the real warehouse.
 
    - *Expect:* `FAILED`, `http=None`, exit code 1, and a `FAILED` row in `raw_data.ingestion_log`. This shows failure handling; it is not a 401 demo. Kaggle's public dataset endpoint still answered 200 with a deliberately wrong key, so do not present a 401 unless you see one.
 
-## Part 6: Dashboard
+## Dashboard
 
-1. **Open the dashboard.** Open `docs/phase6/DE_Project_Dashboard.pbix` in Power BI Desktop and press **Refresh** (PostgreSQL at `localhost:5432`).
+1. **Open the dashboard.** Open `docs/dashboard/DE_Project_Dashboard.pbix` in Power BI Desktop and press **Refresh** (PostgreSQL at `localhost:5432`).
    - *Say:* "One page per analytical question. Every visual reads a `dw` view, so each number can be reproduced in SQL."
    - *Expect:* 3 pages, KPI cards and charts filled, `year` and `season` slicers working on the Q2 page.
-2. **Reconcile one number live.** Run the matching view in psql (see `docs/phase6_notes.md`) and compare it with the card.
-3. **State the insights.** The three findings are in `docs/phase6_notes.md`, section 3.
+2. **Reconcile one number live.** Run the matching view in psql (see [dashboard.md](dashboard.md)) and compare it with the card.
+3. **State the insights.** The findings are in [dashboard.md](dashboard.md).
 
 ## Questions you may be asked
 
@@ -133,13 +133,13 @@ These use the pipeline image and never modify the real warehouse.
 
 11. *How is cleaning different from ingestion?* Ingestion skips identical files by SHA-256; cleaning and the warehouse rebuild from the latest batch on every run.
 12. *Why two quality tiers?* Pre-load checks stop bad data before any write; post-load checks verify keys, relationships, ranges and row counts in the warehouse.
-13. *What happens when a check fails?* The stage exits 1, the transaction rolls back, Kestra skips the later tasks and the warehouse keeps its previous data.
+13. *What happens when a check fails?* A pre-load failure rolls back staging; a warehouse-load failure rolls back the warehouse refresh. Either stops downstream tasks. If only the independent `quality_checks` task fails, the warehouse has already committed and is not rolled back.
 14. *Why does the post-load demo use `dw_test`?* Its copied tables have no constraints, so defects can be injected without touching the real warehouse.
 15. *Why one connection for the warehouse load?* Rebuild and validation share one transaction, so a failed check cannot leave a half-refreshed warehouse.
 
 **Orchestration**
 
-16. *How is the pipeline idempotent?* Raw layer: skip by SHA-256 and append-only batches. Staging and `dw`: `TRUNCATE` + `INSERT` from one batch in one transaction. Primary keys and checks as a backstop.
+16. *How is the pipeline idempotent?* Raw layer: skip by SHA-256 and append-only batches. Kestra refreshes staging and `dw` from the same batch in separate validated transactions; the command-line runner wraps its cleaning, staging and warehouse rebuild in one transaction. Primary keys and checks are a backstop.
 17. *Why not `UPSERT`?* The source is one complete file, not a stream of changes; replacing the whole warehouse from one validated batch is simpler and cannot mix old and new rows.
 18. *Why a separate `quality_checks` task if `load_warehouse` already checks?* The first is a commit gate; the second independently verifies what is actually committed.
-19. *What are the limits?* See [phase5_notes.md](phase5_notes.md#5-known-limitations-be-upfront-about-these): fail-closed on a bad batch, growing raw history, `TRUNCATE` briefly blocks readers, a failed `extract` is only in Kestra's logs.
+19. *What are the operational limits?* See [orchestration-and-idempotency.md](orchestration-and-idempotency.md#operational-limits): a bad batch blocks later loads, raw history grows, `TRUNCATE` briefly blocks readers, and a failed `extract` is only in Kestra's logs.

@@ -87,8 +87,6 @@ services:
       - pipeline_net
     restart: "no"
 
-  # --- Phase 5: workflow orchestration (Kestra) ---------------------------
-
   # Kestra's own metadata database (flows, executions, logs). It is separate
   # from the analytical `postgres` service so pipeline data stays untouched.
   kestra_db:
