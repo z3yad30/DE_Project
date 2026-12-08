@@ -25,13 +25,18 @@ psql_db() { docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRE
 
 | Command | What it does |
 |---|---|
-| `docker compose up -d` | Starts `postgres`, `pgadmin`, `kestra_db` and `kestra`, and builds the pipeline image (`pipeline-image` then exits). |
-| `docker compose up -d --build` | Same, rebuilding the image first. Use after changing scripts, SQL or `requirements.txt`. |
-| `docker compose ps` / `ps -a` | Running containers / all containers, including the exited `pipeline_image_build`. |
+| `docker compose up -d` | Starts `postgres`, `pgadmin`, `kestra_db` and `kestra`, and builds the pipeline and prediction images (their `*-image` services then exit). |
+| `docker compose up -d --build` | Same, rebuilding both images first. Use after changing pipeline/prediction code, SQL or dependency files. |
+| `docker compose ps` / `ps -a` | Running containers / all containers, including exited `pipeline_image_build` and `prediction_image_build`. |
 | `docker compose up -d --force-recreate kestra` | Restarts Kestra so it re-reads `flows/` and the `SECRET_*` values. |
 | `docker compose logs -f kestra` | Follows a service's logs (replace `kestra` with `postgres`, `pgadmin`, ...). Stop with Ctrl+C. |
+| `docker compose --profile train run --rm train` | Runs standalone model training and promotion against `dw`. |
+| `docker compose --profile train run --rm train python train.py --force-retrain true` | Forces a training attempt for the latest successful raw batch. |
+| `docker compose --profile app up -d app` | Starts the Streamlit UI at `http://localhost:8501` by default; change the host port with `PREDICTION_PORT`. |
+| `docker compose logs -f app` | Follows Streamlit logs. |
+| `docker run --rm -v model_store:/models alpine ls -lah /models` | Lists active pointer, training marker, and versioned artifacts in the shared model volume. |
 | `docker compose down` | Removes containers and the network; keeps volumes and `data/raw/`. |
-| `docker compose down -v` | **Also deletes the named volumes: the analytical database, pgAdmin and Kestra state.** Only when you want a blank start. |
+| `docker compose down -v` | **Also deletes the named volumes: the analytical database, pgAdmin and Kestra state, plus prediction model artifacts in `model_store`.** Only when you want a blank start. |
 
 ### Pipeline from the command line
 
@@ -43,6 +48,30 @@ psql_db() { docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRE
 | `docker compose run --rm clean python scripts/stages.py <stage>` | One stage (`clean`, `load`, `quality`), exactly as Kestra runs it. | `STAGE OK`, or `STAGE FAILED` with the error. |
 
 `extract` and `ingest` also need the raw folder and the Kaggle variables, so use `docker compose run --rm ingest` for them. To run the whole flow, use Kestra (see [Run everything](README.md#run-everything)).
+
+### Prediction model and UI
+
+The Kestra flow trains after `quality_checks`; training is best-effort and does
+not fail the data pipeline. It skips a batch whose success or promotion
+rejection is already recorded in `model_store/last_training.json`, or whose
+active metadata proves it was processed. Set the flow input `force_retrain` to
+`true` for a new attempt on the same batch. A promotion rejection leaves
+`current.json` unchanged. The versioned artifacts and pointers live in the
+named Docker volume `model_store` (physical volume name is explicitly
+`model_store`), shared by Kestra's Docker task runner and Compose services.
+
+Start the app once a model has been promoted:
+
+```bash
+docker compose --profile app up -d app
+curl -fsS http://localhost:8501/_stcore/health
+```
+
+Use the UI to upload an original-format Kaggle CSV or enter one raw row. The
+serving process reads the current model from the mounted volume and does not
+access PostgreSQL. To inspect the mounted files, use the `docker run` command
+in the Stack table above. For model schema, promotion settings, and prediction
+input details, see [prediction/README.md](prediction/README.md).
 
 ### Quality checks and failure demos
 
@@ -100,7 +129,7 @@ docker run --rm -v raw_files:/d alpine ls -l /d
 
 ## 4. Re-runs and manual loads
 
-Running the pipeline again on unchanged data is safe: ingestion logs `SKIPPED`, deletes the redundant download when an identical copy is already in the raw folder, and the warehouse is rebuilt to identical counts. Kestra raw files live in the `raw_files` Docker volume; command-line ingestion files live under `data/raw/`. See [orchestration and idempotency](docs/orchestration-and-idempotency.md#idempotency-mechanism).
+Running the pipeline again on unchanged data is safe: ingestion logs `SKIPPED`, deletes the redundant download when an identical copy is already in the raw folder, and the warehouse is rebuilt to identical counts. Model training skips that latest successful raw batch unless forced. Kestra raw files live in the `raw_files` named Docker volume used directly by its task runner; it is not declared as a Compose-managed persistent volume. In contrast, `model_store` is explicitly declared in Compose with physical name `model_store`, so Kestra's Docker task runner, the training service, and the app mount the exact same volume. Command-line ingestion files live under `data/raw/`. See [orchestration and idempotency](docs/orchestration-and-idempotency.md#idempotency-mechanism).
 
 Two things bypass that protection, on purpose:
 
@@ -126,8 +155,12 @@ Two things bypass that protection, on purpose:
 | A change in a script or SQL file has no effect | The files are copied into the image, not mounted. Run `docker compose up -d --build` (or `docker compose build` before `run`). |
 | `postgres` is not healthy yet | Wait and check `docker compose ps`. Dependent services start only after the healthcheck passes. |
 | `Connection refused` to PostgreSQL | From a container, the host is `postgres`, never `localhost`. Check `POSTGRES_HOST`. |
-| Host port 5432, 8080 or 8085 already in use | Another program uses it. Stop it, or change the host-side port in `docker-compose.yml` (Kestra: `KESTRA_PORT` in `.env`). |
+| Host port 5432, 8080, 8085 or 8501 already in use | Another program uses it. Stop it, or change the host-side port in `docker-compose.yml` (`KESTRA_PORT` or `PREDICTION_PORT` in `.env`). |
 | New database credentials in `.env` are ignored | PostgreSQL applies them only when it creates an empty data directory. Either revert them or reset with `docker compose down -v` (this deletes the data). |
 | Files in `data/raw/` belong to root | Containers created them. Fix with `sudo chown -R $USER data`. |
 | `pipeline_image_build` shows `Exited (0)` | Normal; it only builds the image. |
+| `prediction_image_build` shows `Exited (0)` | Normal; it only builds the prediction image. |
+| `train_model` says `TRAIN SKIPPED` | The latest successful raw batch has already had a training outcome recorded. Set flow input `force_retrain=true` to retry it. |
+| `train_model` fails or reports `TRAIN REJECTED` but the flow succeeds | Expected best-effort behavior. Inspect task logs and `model_store`; a rejected candidate does not change `current.json`. |
+| Streamlit says there is no active model | No model has passed the promotion gate yet, or the app cannot see the shared volume. Run/inspect training and verify the `model_store` volume. |
 | Windows: line-ending warnings, or bind mounts not found | Use WSL and keep the checkout in the Linux filesystem (for example `~/DE_Project`). Run `git config --global core.autocrlf input`. |

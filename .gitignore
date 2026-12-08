@@ -20,6 +20,13 @@ __pycache__/
 .venv/
 venv/
 .ipynb_checkpoints/
+**/.ipynb_checkpoints/
+
+# Local prediction model artifacts
+prediction/models/
+prediction/*.joblib
+prediction/*.pkl
+prediction/*.pickle
 
 # Logs
 logs/

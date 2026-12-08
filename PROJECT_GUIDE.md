@@ -23,7 +23,8 @@ The source is the [CAISO Hourly Demand + Population-Weighted Weather dataset](ht
 Kaggle dataset
       |
       v
-Kestra: extract -> ingest -> clean -> load_warehouse -> quality_checks -> success
+Kestra: extract -> ingest -> clean -> load_warehouse -> quality_checks
+                                                  -> train_model (best-effort) -> success
       |                  |        |           |
       |                  |        |           +--> rebuild dw and six views
       |                  |        +--> clean_data.stg_caiso_clean
@@ -35,12 +36,27 @@ Kestra: extract -> ingest -> clean -> load_warehouse -> quality_checks -> succes
                            six analytical SQL views
                               /                 \
                              v                   v
-                 forecast_demand.py       Power BI dashboard
+                 forecast_demand.py           Power BI
+                                      |
+                                      v
+                           prediction trainer
+                                      |
+                                 model_store
+                                      |
+                                      v
+                                Streamlit
 ```
 
-Kestra launches each task in a `de-pipeline:latest` container on the Compose network. Its extracted files use the Docker volume `raw_files`; the optional command-line ingestion service instead bind-mounts the host `data/raw/` directory. The clean stage commits staging after pre-load validation. The warehouse load runs its refresh and post-load checks in a transaction; a failed check rolls back that warehouse refresh. Kestra then verifies the committed warehouse in a separate `quality_checks` task.
+Kestra launches data-pipeline tasks in a `de-pipeline:latest` container and
+the `train_model` task in `de-prediction:latest`, on the Compose network.
+Extracted files use the Docker volume `raw_files`; the optional command-line
+ingestion service instead bind-mounts the host `data/raw/` directory. The clean
+stage commits staging after pre-load validation. The warehouse load runs its
+refresh and post-load checks in a transaction; a failed check rolls back that
+warehouse refresh. Kestra then verifies the committed warehouse in a separate
+`quality_checks` task.
 
-The flow is scheduled daily at 06:00 Africa/Cairo and limits concurrent executions to one queued run. A failing task prevents downstream tasks from running.
+The flow is scheduled daily at 06:00 Africa/Cairo and limits concurrent executions to one queued run. A failing required data task prevents downstream tasks from running. The `train_model` task follows `quality_checks` and is explicitly best-effort: a failure or promotion rejection is logged but does not fail the data pipeline. It skips a raw batch already trained unless the `force_retrain` input is true.
 
 ## Services
 
@@ -49,12 +65,15 @@ The flow is scheduled daily at 06:00 Africa/Cairo and limits concurrent executio
 | `postgres` (`pg_db`) | Analytical PostgreSQL database for the three data schemas. | Host port `5432`; database endpoint `localhost:5432`; no browser UI. |
 | `pgadmin` (`pg_admin`) | Browser-based database administration. | `8080:80`; http://localhost:8080. Login: `PGADMIN_EMAIL` / `PGADMIN_PASSWORD`. Register PostgreSQL with host `postgres`, port `5432`, and `POSTGRES_*` credentials. |
 | `pipeline-image` (`pipeline_image_build`) | Builds the Python/SQL image used by pipeline tasks, then exits. | No port or UI. |
+| `prediction-image` (`prediction_image_build`) | Builds the prediction image used by training and Streamlit, then exits. | No port or UI. |
 | `ingest` | On-demand extraction and raw ingestion; writes CSVs to `./data/raw`. | No port or UI; Compose profile service. |
 | `clean` | On-demand command-line clean, checks, staging and warehouse pipeline. | No port or UI; Compose profile service. |
+| `train` | On-demand model training and promotion, reading `dw` and writing artifacts to `model_store`. | No port or UI; Compose `train` profile. |
+| `app` | Streamlit UI for raw-row demand predictions; serving has no database connection. | Host port `PREDICTION_PORT` (default `8501`); Compose `app` profile. |
 | `kestra_db` | Internal PostgreSQL store for Kestra metadata. | No published port or UI. |
 | `kestra` | Workflow UI, scheduler and task orchestration. | Host port `KESTRA_PORT` (default `8085`); http://localhost:8085 by default. Login: `KESTRA_ADMIN_EMAIL` / `KESTRA_ADMIN_PASSWORD`. |
 
-`docker compose up` starts PostgreSQL, pgAdmin, Kestra and its metadata database, and builds the pipeline image. The profile services `ingest` and `clean` run only when requested. The Kestra container runs as root and mounts the Docker socket so its Docker task runner can start task containers; this local-project configuration is not intended for production.
+`docker compose up` starts PostgreSQL, pgAdmin, Kestra and its metadata database, and builds both pipeline and prediction images. The profile services `ingest`, `clean`, `train` and `app` run only when requested. The Kestra container runs as root and mounts the Docker socket so its Docker task runner can start task containers; this local-project configuration is not intended for production.
 
 ## Pipeline stages
 
@@ -87,6 +106,19 @@ The Compose `clean` service runs this full pipeline through `run_pipeline.py`. K
 ### Quality checks
 
 Kestra's `quality_checks` task reruns the same 34 SQL checks against the committed warehouse. A failed check exits nonzero and marks the execution as failed. Rules and thresholds are in [DATA_QUALITY.md](DATA_QUALITY.md).
+
+### Prediction model
+
+The separate `prediction/` module uses the audited no-lag v1 feature contract
+in [prediction/docs/feature_decisions.md](prediction/docs/feature_decisions.md).
+The `train_model` Kestra task reads the latest successful raw batch identity
+from the ingestion log and the model-training marker in `/models`; it skips an
+already-processed batch unless `force_retrain=true`. It trains and promotes
+from the warehouse only after the data quality gate passes. It uses the named
+Compose volume `model_store`, also mounted by the Streamlit app. Promotion
+rejections and training failures are visible in Kestra but do not invalidate
+the data pipeline. See [prediction/README.md](prediction/README.md) for run
+commands, artifact retention and gate details.
 
 ### Failure demonstrations
 
@@ -138,6 +170,8 @@ Power BI Desktop connects to PostgreSQL at `localhost:5432`, using `POSTGRES_DB`
 | `DQ PASS [name]` / `DQ FAIL [name]` | A data-quality check result. The failed count/details follow the check name. |
 | `LOAD OK dw committed ...` | Warehouse transaction committed and row counts were read. |
 | `QUALITY OK checks_passed=34` | The committed warehouse passed the independent post-load check task. |
+| `TRAIN SKIPPED ...` | The latest successful raw batch was already trained; set `force_retrain=true` to override. |
+| `TRAIN PROMOTED ...` / `TRAIN REJECTED ...` | Candidate model passed or failed the promotion gate. |
 | Kestra Gantt | Green tasks succeeded; a failed task is red and downstream tasks do not start. |
 | `sql/10_inspect_warehouse.sql` output | Latest successful raw-batch, staging and warehouse row counts, followed by key definitions. |
 | `sql/09_idempotency_counts.sql` output | Table counts, duplicate checks, warehouse fingerprint and ingestion history. |
@@ -159,6 +193,7 @@ Copy [.env.example](.env.example) to `.env`; `.env` is ignored by Git.
 | `KESTRA_DB_PASSWORD`, `KESTRA_PORT`, `KESTRA_IMAGE` | Kestra metadata DB password, published UI port, and optional image override. Compose defaults to a pinned image digest. |
 | `SECRET_KAGGLE_USERNAME`, `SECRET_KAGGLE_KEY`, `SECRET_POSTGRES_PASSWORD` | Base64 values generated by `scripts/make_kestra_secrets.sh`, exposed to flow tasks through Kestra's `secret()` function. |
 | `PIPELINE_NETWORK` | Optional Compose network name shared with Kestra task containers. |
+| `PREDICTION_PORT` | Host port for the Streamlit app; defaults to `8501`. |
 
 Kestra reads the environment and flow files at startup. After changing flow files or generated secrets, recreate the Kestra service with `docker compose up -d --force-recreate kestra`.
 
@@ -177,6 +212,13 @@ Kestra reads the environment and flow files at startup. After changing flow file
 ├── docker-compose.yml
 ├── flows/
 │   └── caiso_pipeline.yaml
+├── prediction/
+│   ├── Dockerfile
+│   ├── features.py
+│   ├── train.py
+│   ├── app.py
+│   ├── docs/feature_decisions.md
+│   └── README.md
 ├── scripts/
 │   ├── Dockerfile
 │   ├── requirements.txt
@@ -223,4 +265,4 @@ Kestra reads the environment and flow files at startup. After changing flow file
         └── screenshots/
 ```
 
-The `data/` directory, `.env`, `docs/logs/`, and forecast outputs are local runtime data, not source-controlled project inputs.
+The `data/` directory, `.env`, `docs/logs/`, forecast outputs, and model artifacts in `model_store` are runtime data, not source-controlled project inputs.

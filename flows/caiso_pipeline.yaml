@@ -3,10 +3,13 @@ namespace: de_project
 description: |
   End-to-end CAISO demand + weather pipeline:
   extract (Kaggle) -> ingest (raw_data) -> clean (pre-load checks, staging)
-  -> load (star schema + views, post-load gate) -> quality (SQL checks).
-  A failing task stops every task after it. Re-running on unchanged data is
-  safe: ingestion skips an already-loaded file hash and the warehouse is a
-  full TRUNCATE + INSERT refresh from the latest successful raw batch.
+  -> load (star schema + views, post-load gate) -> quality (SQL checks)
+  -> best-effort prediction-model training.
+  A failing required data task stops later tasks. Model-training failures and
+  promotion rejections are logged but do not fail the data pipeline.
+  Re-running on unchanged data is safe: ingestion skips an already-loaded file
+  hash, the warehouse is refreshed from the latest successful raw batch, and
+  model training skips a batch it has already completed unless forced.
 
   Kestra 2.0 removed pluginDefaults, so the container image, Docker runner and
   environment are written out on every task below on purpose.
@@ -23,6 +26,12 @@ inputs:
       Demo only. When true, the clean task runs the pre-load failure demo
       (an injected negative demand value) so you can show a failed task and
       the halted downstream tasks. Leave false for normal runs.
+  - id: force_retrain
+    type: BOOL
+    defaults: false
+    description: >
+      Train the model even when the latest successful raw batch has already
+      been trained. Normally leave false to skip duplicate work.
 
 # Never let two executions write to the same tables at once.
 concurrency:
@@ -170,10 +179,36 @@ tasks:
       MAX_RETRIES: "3"
     commands:
       - python /app/scripts/stages.py quality
+  - id: train_model
+    type: io.kestra.plugin.scripts.shell.Commands
+    description: >
+      Best-effort model training and promotion after data quality passes.
+      Failures and promotion rejections remain visible in this task's logs but
+      do not fail the data pipeline. Unchanged successful batches are skipped
+      unless force_retrain is true.
+    allowFailure: true
+    timeout: PT30M
+    containerImage: de-prediction:latest
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: "{{ envs.pipeline_network }}"
+      volumes:
+        - model_store:/models
+    env:
+      PYTHONUNBUFFERED: "1"
+      MODEL_DIR: /models
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "{{ envs.postgres_user }}"
+      POSTGRES_DB: "{{ envs.postgres_db }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+    commands:
+      - python /app/train.py --force-retrain {{ inputs.force_retrain }}
   - id: success
     type: io.kestra.plugin.core.log.Log
     level: INFO
-    message: "Pipeline finished: all stages and quality checks passed (execution {{ execution.id }})."
+    message: "Pipeline finished: data stages and quality checks passed; model training was best-effort (execution {{ execution.id }})."
 
 errors:
   - id: pipeline_failed

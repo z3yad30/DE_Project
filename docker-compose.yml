@@ -44,6 +44,15 @@ services:
     command: ["python", "-c", "print('de-pipeline image is built')"]
     restart: "no"
 
+  prediction-image:
+    build:
+      context: .
+      dockerfile: prediction/Dockerfile
+    image: de-prediction:latest
+    container_name: prediction_image_build
+    command: ["python", "-c", "print('de-prediction image is built')"]
+    restart: "no"
+
   ingest:
     build:
       context: .
@@ -86,6 +95,49 @@ services:
     networks:
       - pipeline_net
     restart: "no"
+
+  train:
+    image: de-prediction:latest
+    container_name: prediction_train
+    profiles: ["train"]
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+    volumes:
+      - model_store:/models
+    depends_on:
+      postgres:
+        condition: service_healthy
+      prediction-image:
+        condition: service_completed_successfully
+    networks:
+      - pipeline_net
+    restart: "no"
+    command: ["python", "train.py"]
+
+  app:
+    image: de-prediction:latest
+    container_name: prediction_app
+    profiles: ["app"]
+    command:
+      [
+        "streamlit",
+        "run",
+        "app.py",
+        "--server.address=0.0.0.0",
+        "--server.port=8501"
+      ]
+    ports:
+      - "${PREDICTION_PORT:-8501}:8501"
+    volumes:
+      - model_store:/models:ro
+    depends_on:
+      prediction-image:
+        condition: service_completed_successfully
+    networks:
+      - pipeline_net
+    restart: unless-stopped
 
   # Kestra's own metadata database (flows, executions, logs). It is separate
   # from the analytical `postgres` service so pipeline data stays untouched.
@@ -168,6 +220,8 @@ services:
         condition: service_healthy
       pipeline-image:
         condition: service_completed_successfully
+      prediction-image:
+        condition: service_completed_successfully
     networks:
       - pipeline_net
     restart: unless-stopped
@@ -177,6 +231,8 @@ volumes:
   pgadmin_data:
   kestra_db_data:
   kestra_data:
+  model_store:
+    name: model_store
 
 networks:
   pipeline_net:
