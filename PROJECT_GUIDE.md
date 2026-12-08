@@ -8,7 +8,7 @@ This guide describes the current project architecture, components, data model an
 |---|---|
 | Service | A container definition in Docker Compose, such as `postgres` or `kestra`. |
 | Flow, task, execution | In Kestra, the YAML flow defines tasks; an execution is one run of the flow. |
-| Trigger, input | A trigger starts a flow on a schedule. The `inject_failure` input selects a failure demonstration. |
+| Trigger, input | A trigger starts a flow on a schedule. `inject_failure` selects a failure demonstration; `train_model` enables new-batch training and `force_retrain` forces training regardless of batch history or the other input. |
 | Schema | A namespace in PostgreSQL: `raw_data`, `clean_data`, or `dw`. |
 | Batch | Rows loaded from one source CSV, identified by `_batch_id`. |
 | Grain | The entity represented by a row, such as one UTC hour or one UTC hour in one city. |
@@ -23,8 +23,8 @@ The source is the [CAISO Hourly Demand + Population-Weighted Weather dataset](ht
 Kaggle dataset
       |
       v
-Kestra: extract -> ingest -> clean -> load_warehouse -> quality_checks
-                                                  -> train_model (best-effort) -> success
+Kestra: extract -> ingest -> clean -> load_warehouse -> quality_checks -> success
+                                                  \-> optional train_model
       |                  |        |           |
       |                  |        |           +--> rebuild dw and six views
       |                  |        +--> clean_data.stg_caiso_clean
@@ -56,7 +56,7 @@ refresh and post-load checks in a transaction; a failed check rolls back that
 warehouse refresh. Kestra then verifies the committed warehouse in a separate
 `quality_checks` task.
 
-The flow is scheduled daily at 06:00 Africa/Cairo and limits concurrent executions to one queued run. A failing required data task prevents downstream tasks from running. The `train_model` task follows `quality_checks` and is explicitly best-effort: a failure or promotion rejection is logged but does not fail the data pipeline. It skips a raw batch already trained unless the `force_retrain` input is true.
+The flow is scheduled daily at 06:00 Africa/Cairo and limits concurrent executions to one queued run. The schedule explicitly sets `train_model=false` and `force_retrain=false`; normal executions also default to no model training. The conditional task follows `quality_checks` and runs when either input is true. It is best-effort: failure or promotion rejection is logged but does not fail the data pipeline. Without force, it skips a raw batch already processed; forced attempts still pass through the promotion gate.
 
 ## Services
 
@@ -111,14 +111,18 @@ Kestra's `quality_checks` task reruns the same 34 SQL checks against the committ
 
 The separate `prediction/` module uses the audited no-lag v1 feature contract
 in [prediction/docs/feature_decisions.md](prediction/docs/feature_decisions.md).
-The `train_model` Kestra task reads the latest successful raw batch identity
-from the ingestion log and the model-training marker in `/models`; it skips an
-already-processed batch unless `force_retrain=true`. It trains and promotes
-from the warehouse only after the data quality gate passes. It uses the named
-Compose volume `model_store`, also mounted by the Streamlit app. Promotion
-rejections and training failures are visible in Kestra but do not invalidate
-the data pipeline. See [prediction/README.md](prediction/README.md) for run
-commands, artifact retention and gate details.
+Training is manual: it runs in Kestra when either `train_model=true` or
+`force_retrain=true`, or through the Compose `train` service. With both inputs
+false, the task is skipped. `train_model=true, force_retrain=false` trains a
+new batch and skips an already-processed one. `force_retrain=true` trains
+regardless of `train_model` or batch history. The promotion gate still decides
+whether a candidate becomes active. A fresh setup has no model until a
+requested or manual training run passes promotion. Training reads the
+warehouse only after the data quality gate passes and uses the named Compose
+volume `model_store`, also mounted by the Streamlit app. Promotion rejections
+and training failures are visible in Kestra but do not invalidate the data
+pipeline. See [prediction/README.md](prediction/README.md) for commands,
+artifact retention and gate details.
 
 ### Failure demonstrations
 
@@ -170,7 +174,7 @@ Power BI Desktop connects to PostgreSQL at `localhost:5432`, using `POSTGRES_DB`
 | `DQ PASS [name]` / `DQ FAIL [name]` | A data-quality check result. The failed count/details follow the check name. |
 | `LOAD OK dw committed ...` | Warehouse transaction committed and row counts were read. |
 | `QUALITY OK checks_passed=34` | The committed warehouse passed the independent post-load check task. |
-| `TRAIN SKIPPED ...` | The latest successful raw batch was already trained; set `force_retrain=true` to override. |
+| `TRAIN SKIPPED ...` | The trainer exited successfully without fitting because the latest successful raw batch was already processed; set `force_retrain=true` to train again. |
 | `TRAIN PROMOTED ...` / `TRAIN REJECTED ...` | Candidate model passed or failed the promotion gate. |
 | Kestra Gantt | Green tasks succeeded; a failed task is red and downstream tasks do not start. |
 | `sql/10_inspect_warehouse.sql` output | Latest successful raw-batch, staging and warehouse row counts, followed by key definitions. |
