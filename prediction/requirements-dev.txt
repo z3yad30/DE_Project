@@ -1,0 +1,9 @@
+jupyter
+ipykernel
+pandas
+numpy
+matplotlib
+seaborn
+scikit-learn
+psycopg2-binary
+python-dotenv

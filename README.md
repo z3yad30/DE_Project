@@ -20,14 +20,22 @@ Kestra flow: extract -> ingest -> clean + 19 Python checks
         raw_data schema                  v
                                   PostgreSQL dw schema
                                   six analytical views
-                                    /            \
-                                   v              v
-                         forecast_demand.py   Power BI dashboard
+                                    /           \
+                                   v             v
+                         forecast_demand.py   Power BI
+                                      |
+                                      v
+                            prediction trainer
+                                      |
+                                 model_store
+                                      |
+                                      v
+                                Streamlit UI
 ```
 
 Kestra stores its extracted CSVs in a Docker volume. The optional command-line `ingest` service instead writes to the host folder `data/raw/`. The command-line `clean` service runs the complete clean-and-load pipeline without Kestra.
 
-The Kestra flow runs `extract`, `ingest`, `clean`, `load_warehouse`, and `quality_checks` in order, then logs success. A failure stops downstream tasks. It is also scheduled daily at 06:00 Africa/Cairo.
+The Kestra flow runs `extract`, `ingest`, `clean`, `load_warehouse`, and `quality_checks` in order, then runs best-effort model training and logs success. A failure in a required data task stops downstream tasks; model-training failure or promotion rejection is logged but does not fail the data pipeline. It is also scheduled daily at 06:00 Africa/Cairo.
 
 ## Components
 
@@ -38,17 +46,21 @@ The Kestra flow runs `extract`, `ingest`, `clean`, `load_warehouse`, and `qualit
 | `kestra` | Runs, schedules and exposes the pipeline UI. | Compose service; UI at http://localhost:8085 by default (`KESTRA_PORT` can change it). Login: `KESTRA_ADMIN_EMAIL` / `KESTRA_ADMIN_PASSWORD` from `.env`. |
 | `kestra_db` | Stores Kestra metadata, separate from the analytical database. | Compose service; internal only, no published port or UI. |
 | `pipeline-image` | Builds `de-pipeline:latest`, the image used by Kestra tasks and one-off Python services; exits after building. | Compose service; no UI or published port. |
+| `prediction-image` | Builds `de-prediction:latest`, shared by trainer and Streamlit; exits after building. | Compose service; no UI or published port. |
 | `ingest` | Downloads the Kaggle source and loads it to the raw database schema. | Compose service with a profile; run with `docker compose run`. No UI or published port. |
 | `clean` | Runs the command-line clean, checks and warehouse load. | Compose service with a profile; run with `docker compose run`. No UI or published port. |
-| Kestra flow | Orchestrates five pipeline stages, failure handling, a demo input and a daily schedule. | [flows/caiso_pipeline.yaml](flows/caiso_pipeline.yaml), flow `de_project` / `caiso_pipeline`. |
+| `train` | Trains/promotes the no-lag prediction model from `dw`; uses the `model_store` volume. | Compose service with the `train` profile; no UI or published port. |
+| `app` | Serves the active prediction model in Streamlit; database-free at serving time. | Compose service with the `app` profile; host port `PREDICTION_PORT` (default `8501`), http://localhost:8501. |
+| Kestra flow | Orchestrates the data stages, quality gate, non-blocking model training, force-retrain input and daily schedule. | [flows/caiso_pipeline.yaml](flows/caiso_pipeline.yaml), flow `de_project` / `caiso_pipeline`. |
 | Extract and ingest scripts | Download the Kaggle CSV, fingerprint it, load raw rows and record each ingestion attempt. | [extract.py](scripts/extract.py), [ingest.py](scripts/ingest.py), [load_raw.py](scripts/load_raw.py); called by Kestra stages and the Compose ingestion service. |
 | Cleaning and quality scripts | Type and clean a batch, run 19 Python pre-load checks and 34 SQL post-load checks, and coordinate the command-line pipeline. | [clean.py](scripts/clean.py), [preload_checks.py](scripts/preload_checks.py), [run_quality.py](scripts/run_quality.py), [run_pipeline.py](scripts/run_pipeline.py), [stages.py](scripts/stages.py). |
 | Demo and support scripts | Provide isolated quality-failure demos, shared logging/types, and Kestra secret generation. | [demo_preload_fail.py](scripts/demo_preload_fail.py), [demo_quality_fail.py](scripts/demo_quality_fail.py), [dq_common.py](scripts/dq_common.py), [logging_config.py](scripts/logging_config.py), [make_kestra_secrets.sh](scripts/make_kestra_secrets.sh). |
 | Forecast model | Compares an hour/weekend mean baseline with a histogram gradient-boosting regressor; writes metrics, predictions, feature importance and plots. It is standalone, not run by Kestra. | [forecast_demand.py](scripts/forecast_demand.py); reads the warehouse and writes to `forecast_output/`. Requires the additional Python packages listed under “Run everything.” |
+| Prediction model and UI | Trains the audited 15-feature v1 model, stores promoted versions in `model_store`, and serves raw-row what-if predictions without a database connection. | [prediction/](prediction/); details and commands in [prediction/README.md](prediction/README.md). |
 | SQL resources | Raw schema, warehouse schema/load, six analytical views, quality checks, and manual inspection/profiling queries. | [sql/](sql/). `01_raw_schema.sql`, `04_schema_dw.sql`, `05_load_dw.sql`, `06_views_q1.sql`–`08_views_q3.sql`, and `quality_checks.sql` are run by the pipeline; `02_raw_proof.sql`, `03_profile_raw.sql`, `09_idempotency_counts.sql`, and `10_inspect_warehouse.sql` are manual queries. |
 | Power BI dashboard | Three-page dashboard using the six warehouse views. The `.pbix` is a desktop file, not a Compose service. | [DE_Project_Dashboard.pbix](docs/dashboard/DE_Project_Dashboard.pbix). Open in Power BI Desktop; data source is PostgreSQL at `localhost:5432`, database `POSTGRES_DB`, login `POSTGRES_USER` / `POSTGRES_PASSWORD` from `.env`. |
 
-The pipeline image is built from [scripts/Dockerfile](scripts/Dockerfile) and [scripts/requirements.txt](scripts/requirements.txt).
+The pipeline image is built from [scripts/Dockerfile](scripts/Dockerfile) and [scripts/requirements.txt](scripts/requirements.txt). The separate prediction image is built from [prediction/Dockerfile](prediction/Dockerfile) and [prediction/requirements.txt](prediction/requirements.txt).
 
 ## Run everything
 
@@ -70,7 +82,7 @@ Requirements: Git, Docker with Compose v2, a Kaggle account/API token, Python 3,
    ./scripts/make_kestra_secrets.sh
    ```
 
-4. Start the stack and build the pipeline image:
+4. Start the stack and build the pipeline and prediction images:
 
    ```bash
    docker compose up -d --build
@@ -79,7 +91,15 @@ Requirements: Git, Docker with Compose v2, a Kaggle account/API token, Python 3,
 
    Wait until `postgres` is healthy and `kestra` is running. The `pipeline_image_build` container exiting with code 0 is expected. `ingest` and `clean` are on-demand services and are not started here.
 
-5. Run the normal Kestra flow. Open http://localhost:8085, sign in with `KESTRA_ADMIN_EMAIL` and `KESTRA_ADMIN_PASSWORD`, open `de_project` / `caiso_pipeline`, and press **Execute**. Wait for `extract`, `ingest`, `clean`, `load_warehouse`, `quality_checks`, and `success` to finish.
+5. Run the normal Kestra flow. Open http://localhost:8085, sign in with `KESTRA_ADMIN_EMAIL` and `KESTRA_ADMIN_PASSWORD`, open `de_project` / `caiso_pipeline`, and press **Execute**. Wait for `extract`, `ingest`, `clean`, `load_warehouse`, `quality_checks`, `train_model`, and `success` to finish. `train_model` is best-effort: a failure or promotion rejection is visible in its logs but does not fail the data pipeline. For an unchanged batch it logs a skip; set the flow input `force_retrain` to `true` to override the skip.
+
+   After a model has been promoted, start the UI:
+
+   ```bash
+   docker compose --profile app up -d app
+   ```
+
+   Open http://localhost:8501 (or the configured `PREDICTION_PORT`). The app reads the active artifact from the shared `model_store` volume and does not connect to PostgreSQL. See [prediction/README.md](prediction/README.md) for standalone training, serving, and artifact details.
 
 6. To demonstrate failure handling, execute the same flow with input `inject_failure` set to `true`. The `clean` task runs the pre-load negative-demand demo and fails; the error handler logs the failure and downstream load/check tasks do not run. The equivalent standalone demonstration is:
 
@@ -148,7 +168,7 @@ For detailed command-specific fixes, see [OPERATIONS.md](OPERATIONS.md#5-trouble
 
 ## Idempotency and data quality
 
-Ingestion compares a CSV’s SHA-256 with successful ingestion history. An unchanged file is logged as `SKIPPED` instead of being loaded again. Cleaning selects the latest successful batch; the warehouse is rebuilt from that batch in a transaction. The post-load checks gate the warehouse commit, and Kestra runs them again against the committed warehouse in a separate task.
+Ingestion compares a CSV’s SHA-256 with successful ingestion history. An unchanged file is logged as `SKIPPED` instead of being loaded again. Cleaning selects the latest successful batch; the warehouse is rebuilt from that batch in a transaction. The post-load checks gate the warehouse commit, and Kestra runs them again against the committed warehouse in a separate task. Model training records the last processed successful raw batch and skips it on subsequent runs; `force_retrain=true` overrides that skip. Model-training failures and promotion rejections do not fail the data pipeline.
 
 The pipeline runs 19 Python pre-load checks and 34 SQL post-load checks. They cover required columns and types, row counts, timestamps, demand and weather ranges, null thresholds, keys, foreign keys, and raw-to-warehouse reconciliation. Failure handling and thresholds are documented in [DATA_QUALITY.md](DATA_QUALITY.md).
 
@@ -175,6 +195,7 @@ The pipeline runs 19 Python pre-load checks and 34 SQL post-load checks. They co
 │   └── dashboard.md
 ├── flows/caiso_pipeline.yaml  Kestra pipeline
 ├── scripts/                   Pipeline, quality, demo and forecast scripts
+├── prediction/                Feature contract, trainer, Streamlit app and docs
 ├── sql/                       Schemas, warehouse load, views and checks
 ├── docker-compose.yml
 ├── DATA_QUALITY.md
@@ -194,6 +215,7 @@ The pipeline runs 19 Python pre-load checks and 34 SQL post-load checks. They co
 - [Cleaning, warehouse and analytical view notes](docs/cleaning-and-warehouse.md).
 - [Kestra orchestration and idempotency notes](docs/orchestration-and-idempotency.md).
 - [Dashboard, reconciliation and findings](docs/dashboard.md).
+- [Prediction model and UI](prediction/README.md).
 
 ## Team
 

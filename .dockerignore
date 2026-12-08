@@ -1,5 +1,6 @@
 .git
 .env
+.env.*
 data/
 .venv/
 venv/
@@ -9,3 +10,12 @@ __pycache__/
 *.parquet
 docs/
 flows/
+prediction/docs/
+prediction/notebooks/
+prediction/tests/
+prediction/requirements-dev.txt
+prediction/models/
+prediction/*.joblib
+prediction/*.pkl
+prediction/*.pickle
+**/.ipynb_checkpoints/

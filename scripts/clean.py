@@ -6,6 +6,13 @@ import pandas as pd
 from dataclasses import dataclass, field
 from psycopg2.extras import execute_values
 
+from cleaning_utils import (
+    parse_datetime_utc,
+    parse_integer,
+    parse_local_wall_time,
+    parse_numeric,
+    parse_strict_boolean,
+)
 from load_raw import connect
 from logging_config import get_logger
 
@@ -131,24 +138,12 @@ def clean_dataframe(df):
         df[col] = df[col].replace("", pd.NA)
 
     # 2. Convert datetime columns while preserving timezones
-    df["datetime_utc"] = pd.to_datetime(
-        df["datetime_utc"],
-        errors="raise",
-        utc=True
-    )
+    df["datetime_utc"] = parse_datetime_utc(df["datetime_utc"])
 
     # Convert UTC timestamps to California local wall-clock time
     # The source strings include explicit -07:00/-08:00 offsets. Parse them
     # as UTC-aware timestamps first, then convert to California local wall time.
-    df["datetime_local"] = (
-        pd.to_datetime(
-            df["datetime_local"],
-            errors="raise",
-            utc=True
-        )
-        .dt.tz_convert("America/Los_Angeles")
-        .dt.tz_localize(None)
-    )
+    df["datetime_local"] = parse_local_wall_time(df["datetime_local"])
 
     if not df.empty:
         local_hour_matches = (
@@ -176,11 +171,7 @@ def clean_dataframe(df):
                 f"found: {examples}"
             )
 
-    df["_ingested_at"] = pd.to_datetime(
-        df["_ingested_at"],
-        errors="raise",
-        utc=True
-    )
+    df["_ingested_at"] = parse_datetime_utc(df["_ingested_at"])
 
     # 3. Convert numeric columns
     numeric_cols = [
@@ -205,10 +196,7 @@ def clean_dataframe(df):
     ]
 
     for col in numeric_cols:
-        df[col] = pd.to_numeric(
-            df[col],
-            errors="raise"
-        )
+        df[col] = parse_numeric(df[col])
 
     # 4. Convert integer columns
     integer_cols = [
@@ -218,10 +206,7 @@ def clean_dataframe(df):
     ]
 
     for col in integer_cols:
-        df[col] = pd.to_numeric(
-            df[col],
-            errors="raise"
-        ).astype("Int64")
+        df[col] = parse_integer(df[col])
 
     # 5. Convert boolean columns with strict validation
     boolean_cols = [
@@ -238,32 +223,7 @@ def clean_dataframe(df):
     ]
 
     for col in boolean_cols:
-        normalized = df[col].astype("string")
-
-        invalid_values = (
-            df[col].notna()
-            & ~normalized.isin(["True", "False"])
-        )
-
-        if invalid_values.any():
-            examples = (
-                df.loc[invalid_values, col]
-                .unique()
-                .tolist()
-            )
-
-            raise ValueError(
-                f"Invalid boolean values in {col}: {examples}"
-            )
-
-        df[col] = (
-            normalized
-            .map({
-                "True": True,
-                "False": False
-            })
-            .astype("boolean")
-        )
+        df[col] = parse_strict_boolean(df[col], col)
 
     # 6. Validate required demand values
     if df["demand_mwh"].isna().any():

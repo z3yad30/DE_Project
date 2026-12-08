@@ -18,6 +18,12 @@ Quality gates run before and after the warehouse load:
 | Kestra task `load_warehouse` (command line: same run) | The 34 SQL post-load checks, inside the transaction that rebuilds `dw` | The transaction rolls back, `dw` keeps its previous contents, and `quality_checks` is skipped. |
 | Kestra task `quality_checks` | The same 34 checks again, against what is committed in `dw` | The task fails and the execution is marked failed. |
 
+After `quality_checks` passes, Kestra runs the separate `train_model` task as
+best-effort work. Model-training failures and promotion-gate rejections remain
+visible in that task's logs but do not change the result of the data quality
+checks or fail the data pipeline. Training reads the warehouse only after the
+quality gate and does not create or alter any `dw` tables.
+
 Run the checks from the repository root. The scripts live in the pipeline image, so run them through the `clean` service:
 
 ```sh
