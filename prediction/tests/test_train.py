@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -141,6 +142,87 @@ class BatchIdempotencyTests(unittest.TestCase):
                     )
 
         build_frame.assert_called_once()
+
+    def test_new_batch_reaches_training_with_or_without_force(self):
+        for force_retrain in (False, True):
+            with self.subTest(force_retrain=force_retrain):
+                with tempfile.TemporaryDirectory() as temporary_dir:
+                    model_dir = Path(temporary_dir)
+                    (model_dir / "last_training.json").write_text(
+                        '{"raw_batch_id":"batch-1","status":"promoted"}\n',
+                        encoding="utf-8",
+                    )
+                    with (
+                        patch.object(
+                            train,
+                            "_latest_successful_raw_batch_id",
+                            return_value="batch-2",
+                        ),
+                        patch.object(
+                            train,
+                            "build_training_frame",
+                            side_effect=RuntimeError(
+                                "new batch training reached",
+                            ),
+                        ) as build_frame,
+                    ):
+                        with self.assertRaisesRegex(
+                            RuntimeError,
+                            "new batch training reached",
+                        ):
+                            train.train_and_promote(
+                                object(),
+                                model_dir=model_dir,
+                                force_retrain=force_retrain,
+                            )
+
+                    build_frame.assert_called_once()
+
+    def test_kestra_switch_expression_matches_eight_case_matrix(self):
+        flow_path = Path(__file__).resolve().parents[2] / "flows" / "caiso_pipeline.yaml"
+        flow_text = flow_path.read_text(encoding="utf-8")
+        match = re.search(
+            r'^\s+runIf:\s*"\{\{\s*(.*?)\s*\}\}"\s*$',
+            flow_text,
+            flags=re.MULTILINE,
+        )
+        self.assertIsNotNone(match, "train_model must have a Kestra runIf")
+        expression = match.group(1)
+        self.assertEqual(
+            expression,
+            "inputs.train_model or inputs.force_retrain",
+        )
+
+        same_batch = {
+            (False, False): "no train",
+            (True, False): "skip",
+            (True, True): "train",
+            (False, True): "train",
+        }
+        new_batch = {
+            (False, False): "no train",
+            (True, False): "train",
+            (True, True): "train",
+            (False, True): "train",
+        }
+        for already_trained, cases in (
+            (True, same_batch),
+            (False, new_batch),
+        ):
+            for (train_model, force_retrain), expected in cases.items():
+                with self.subTest(
+                    already_trained=already_trained,
+                    train_model=train_model,
+                    force_retrain=force_retrain,
+                ):
+                    run_task = train_model or force_retrain
+                    if not run_task:
+                        actual = "no train"
+                    elif already_trained and not force_retrain:
+                        actual = "skip"
+                    else:
+                        actual = "train"
+                    self.assertEqual(actual, expected)
 
     def test_active_model_metadata_recovers_missing_training_marker(self):
         with tempfile.TemporaryDirectory() as temporary_dir:

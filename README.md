@@ -35,7 +35,7 @@ Kestra flow: extract -> ingest -> clean + 19 Python checks
 
 Kestra stores its extracted CSVs in a Docker volume. The optional command-line `ingest` service instead writes to the host folder `data/raw/`. The command-line `clean` service runs the complete clean-and-load pipeline without Kestra.
 
-The Kestra flow runs `extract`, `ingest`, `clean`, `load_warehouse`, and `quality_checks` in order, then runs best-effort model training and logs success. A failure in a required data task stops downstream tasks; model-training failure or promotion rejection is logged but does not fail the data pipeline. It is also scheduled daily at 06:00 Africa/Cairo.
+The Kestra flow runs `extract`, `ingest`, `clean`, `load_warehouse`, and `quality_checks` in order. Model training is opt-in and disabled by default, including on the daily schedule. Either `train_model=true` or `force_retrain=true` enables the trainer; without `force_retrain`, it skips an already-trained raw batch. Training is best-effort: failures and promotion rejections are logged but do not fail the data pipeline. The flow is scheduled daily at 06:00 Africa/Cairo.
 
 ## Components
 
@@ -51,7 +51,7 @@ The Kestra flow runs `extract`, `ingest`, `clean`, `load_warehouse`, and `qualit
 | `clean` | Runs the command-line clean, checks and warehouse load. | Compose service with a profile; run with `docker compose run`. No UI or published port. |
 | `train` | Trains/promotes the no-lag prediction model from `dw`; uses the `model_store` volume. | Compose service with the `train` profile; no UI or published port. |
 | `app` | Serves the active prediction model in Streamlit; database-free at serving time. | Compose service with the `app` profile; host port `PREDICTION_PORT` (default `8501`), http://localhost:8501. |
-| Kestra flow | Orchestrates the data stages, quality gate, non-blocking model training, force-retrain input and daily schedule. | [flows/caiso_pipeline.yaml](flows/caiso_pipeline.yaml), flow `de_project` / `caiso_pipeline`. |
+| Kestra flow | Orchestrates the data stages, quality gate, opt-in non-blocking model training, force-retrain input and daily schedule. | [flows/caiso_pipeline.yaml](flows/caiso_pipeline.yaml), flow `de_project` / `caiso_pipeline`. |
 | Extract and ingest scripts | Download the Kaggle CSV, fingerprint it, load raw rows and record each ingestion attempt. | [extract.py](scripts/extract.py), [ingest.py](scripts/ingest.py), [load_raw.py](scripts/load_raw.py); called by Kestra stages and the Compose ingestion service. |
 | Cleaning and quality scripts | Type and clean a batch, run 19 Python pre-load checks and 34 SQL post-load checks, and coordinate the command-line pipeline. | [clean.py](scripts/clean.py), [preload_checks.py](scripts/preload_checks.py), [run_quality.py](scripts/run_quality.py), [run_pipeline.py](scripts/run_pipeline.py), [stages.py](scripts/stages.py). |
 | Demo and support scripts | Provide isolated quality-failure demos, shared logging/types, and Kestra secret generation. | [demo_preload_fail.py](scripts/demo_preload_fail.py), [demo_quality_fail.py](scripts/demo_quality_fail.py), [dq_common.py](scripts/dq_common.py), [logging_config.py](scripts/logging_config.py), [make_kestra_secrets.sh](scripts/make_kestra_secrets.sh). |
@@ -91,9 +91,18 @@ Requirements: Git, Docker with Compose v2, a Kaggle account/API token, Python 3,
 
    Wait until `postgres` is healthy and `kestra` is running. The `pipeline_image_build` container exiting with code 0 is expected. `ingest` and `clean` are on-demand services and are not started here.
 
-5. Run the normal Kestra flow. Open http://localhost:8085, sign in with `KESTRA_ADMIN_EMAIL` and `KESTRA_ADMIN_PASSWORD`, open `de_project` / `caiso_pipeline`, and press **Execute**. Wait for `extract`, `ingest`, `clean`, `load_warehouse`, `quality_checks`, `train_model`, and `success` to finish. `train_model` is best-effort: a failure or promotion rejection is visible in its logs but does not fail the data pipeline. For an unchanged batch it logs a skip; set the flow input `force_retrain` to `true` to override the skip.
+5. Run the data pipeline. Open http://localhost:8085, sign in with `KESTRA_ADMIN_EMAIL` and `KESTRA_ADMIN_PASSWORD`, open `de_project` / `caiso_pipeline`, and press **Execute**. Leave both inputs false for a normal run; no model is created on a fresh setup. `force_retrain=true` runs training regardless of `train_model`; otherwise, set `train_model=true` to train new raw batches.
 
-   After a model has been promoted, start the UI:
+   | `train_model` | `force_retrain` | Same raw batch already trained | New raw batch |
+   |---|---|---|---|
+   | `false` | `false` | No training | No training |
+   | `true` | `false` | Skip and log | Train |
+   | `true` | `true` | Train | Train |
+   | `false` | `true` | Train | Train |
+
+   When the trainer runs, it may log `TRAIN SKIPPED` and exit successfully; a green task indicates the command succeeded, not necessarily that it fit a model. Training failures and promotion rejections are visible in task logs but do not fail the data pipeline. The promotion gate still decides whether a trained model is published. Alternatively, train manually with `docker compose --profile train run --rm train`. The task is conditionally skipped when both inputs are false.
+
+   After a model has been promoted (or a manual training run passes the gate), start the UI:
 
    ```bash
    docker compose --profile app up -d app
@@ -168,7 +177,7 @@ For detailed command-specific fixes, see [OPERATIONS.md](OPERATIONS.md#5-trouble
 
 ## Idempotency and data quality
 
-Ingestion compares a CSV’s SHA-256 with successful ingestion history. An unchanged file is logged as `SKIPPED` instead of being loaded again. Cleaning selects the latest successful batch; the warehouse is rebuilt from that batch in a transaction. The post-load checks gate the warehouse commit, and Kestra runs them again against the committed warehouse in a separate task. Model training records the last processed successful raw batch and skips it on subsequent runs; `force_retrain=true` overrides that skip. Model-training failures and promotion rejections do not fail the data pipeline.
+Ingestion compares a CSV’s SHA-256 with successful ingestion history. An unchanged file is logged as `SKIPPED` instead of being loaded again. Cleaning selects the latest successful batch; the warehouse is rebuilt from that batch in a transaction. The post-load checks gate the warehouse commit, and Kestra runs them again against the committed warehouse in a separate task. Model training is disabled by default, including for daily schedule runs. When either input enables the trainer, it records the last processed successful raw batch: `train_model=true, force_retrain=false` skips an already-processed batch, while `force_retrain=true` trains regardless of the previous batch marker and regardless of `train_model`. The promotion gate still applies to every trained candidate. A fresh setup has no model until a training run is requested and passes promotion. Training failures and promotion rejections do not fail the data pipeline.
 
 The pipeline runs 19 Python pre-load checks and 34 SQL post-load checks. They cover required columns and types, row counts, timestamps, demand and weather ranges, null thresholds, keys, foreign keys, and raw-to-warehouse reconciliation. Failure handling and thresholds are documented in [DATA_QUALITY.md](DATA_QUALITY.md).
 

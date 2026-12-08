@@ -30,8 +30,8 @@ psql_db() { docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRE
 | `docker compose ps` / `ps -a` | Running containers / all containers, including exited `pipeline_image_build` and `prediction_image_build`. |
 | `docker compose up -d --force-recreate kestra` | Restarts Kestra so it re-reads `flows/` and the `SECRET_*` values. |
 | `docker compose logs -f kestra` | Follows a service's logs (replace `kestra` with `postgres`, `pgadmin`, ...). Stop with Ctrl+C. |
-| `docker compose --profile train run --rm train` | Runs standalone model training and promotion against `dw`. |
-| `docker compose --profile train run --rm train python train.py --force-retrain true` | Forces a training attempt for the latest successful raw batch. |
+| `docker compose --profile train run --rm train` | Manually trains and attempts promotion against `dw`. |
+| `docker compose --profile train run --rm train python train.py --force-retrain true` | Manually forces a training attempt for the latest successful raw batch; promotion gate still applies. |
 | `docker compose --profile app up -d app` | Starts the Streamlit UI at `http://localhost:8501` by default; change the host port with `PREDICTION_PORT`. |
 | `docker compose logs -f app` | Follows Streamlit logs. |
 | `docker run --rm -v model_store:/models alpine ls -lah /models` | Lists active pointer, training marker, and versioned artifacts in the shared model volume. |
@@ -51,14 +51,35 @@ psql_db() { docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRE
 
 ### Prediction model and UI
 
-The Kestra flow trains after `quality_checks`; training is best-effort and does
-not fail the data pipeline. It skips a batch whose success or promotion
-rejection is already recorded in `model_store/last_training.json`, or whose
-active metadata proves it was processed. Set the flow input `force_retrain` to
-`true` for a new attempt on the same batch. A promotion rejection leaves
-`current.json` unchanged. The versioned artifacts and pointers live in the
+Model training in Kestra is manual/opt-in through flow inputs. Both
+`train_model` and `force_retrain` default to false, including on the daily
+schedule. A fresh setup has no active model until a requested or manual
+training run passes the promotion gate.
+
+| `train_model` | `force_retrain` | Result |
+|---|---|---|
+| `false` | `false` | No training. |
+| `true` | `false` | Train a new raw batch; skip and log if it was already processed. |
+| `true` | `true` | Train, even if the latest raw batch was already processed. |
+| `false` | `true` | Train, even though `train_model` is false. |
+
+The training task runs when either input is true. `force_retrain=true` always
+starts a training attempt; the promotion gate still decides whether the
+candidate becomes active. With `force_retrain=false`, the skip marker includes
+both promoted and rejected attempts, and active model metadata also detects an
+already-trained batch. A promotion rejection leaves `current.json` unchanged.
+Training is best-effort and does not fail the data pipeline. The versioned
+artifacts and pointers live in the
 named Docker volume `model_store` (physical volume name is explicitly
 `model_store`), shared by Kestra's Docker task runner and Compose services.
+
+To train new batches, execute the flow with `train_model=true`. To force
+training on any batch, set `force_retrain=true`, whether or not
+`train_model` is true. To train without executing the data flow:
+
+```bash
+docker compose --profile train run --rm train
+```
 
 Start the app once a model has been promoted:
 
@@ -160,7 +181,8 @@ Two things bypass that protection, on purpose:
 | Files in `data/raw/` belong to root | Containers created them. Fix with `sudo chown -R $USER data`. |
 | `pipeline_image_build` shows `Exited (0)` | Normal; it only builds the image. |
 | `prediction_image_build` shows `Exited (0)` | Normal; it only builds the prediction image. |
-| `train_model` says `TRAIN SKIPPED` | The latest successful raw batch has already had a training outcome recorded. Set flow input `force_retrain=true` to retry it. |
+| There is no `train_model` task in a flow execution | Expected when both inputs are false (the default, also used by the schedule). |
+| `train_model` task is green but logs `TRAIN SKIPPED` | The command succeeded but did not fit a model: the batch already had a training outcome. Set `force_retrain=true` to train again; the promotion gate still applies. |
 | `train_model` fails or reports `TRAIN REJECTED` but the flow succeeds | Expected best-effort behavior. Inspect task logs and `model_store`; a rejected candidate does not change `current.json`. |
-| Streamlit says there is no active model | No model has passed the promotion gate yet, or the app cannot see the shared volume. Run/inspect training and verify the `model_store` volume. |
+| Streamlit says there is no active model | Expected on a fresh setup until an opted-in or manual training run passes promotion, or the app cannot see the shared volume. Run/inspect training and verify `model_store`. |
 | Windows: line-ending warnings, or bind mounts not found | Use WSL and keep the checkout in the Linux filesystem (for example `~/DE_Project`). Run `git config --global core.autocrlf input`. |

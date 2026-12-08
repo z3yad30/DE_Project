@@ -15,7 +15,10 @@ Start the project stack and build both images:
 docker compose up -d --build
 ```
 
-For manual training from the latest warehouse contents:
+Training is manual/opt-in. A fresh setup has no active model until a training
+run is explicitly requested and passes the promotion gate.
+
+To train manually from the latest warehouse contents:
 
 ```bash
 docker compose --profile train run --rm train
@@ -28,7 +31,23 @@ evaluates against the hour/weekend-mean baseline, and applies the promotion
 gate. A rejected candidate exits non-zero with a clear message; its task logs
 are visible in Kestra, but do not fail the data pipeline.
 
-To force a manual attempt on a batch already processed:
+In Kestra, model training is disabled by default (including on the daily
+schedule). The flow inputs have these behaviors:
+
+| `train_model` | `force_retrain` | Result |
+|---|---|---|
+| `false` | `false` | No training. |
+| `true` | `false` | Train a new raw batch; skip and log if it was already processed. |
+| `true` | `true` | Train, even if the latest raw batch was already processed. |
+| `false` | `true` | Train, even though `train_model` is false. |
+
+The task runs if either input is true. Set `train_model=true` to train new
+batches without forcing repeats. `force_retrain=true` always starts training,
+regardless of `train_model` or batch history. The promotion gate still decides
+whether the candidate becomes active. The flow task is best-effort: a failure
+or promotion rejection is logged but does not fail the data pipeline.
+
+To force a manual CLI attempt on a batch already processed:
 
 ```bash
 docker compose --profile train run --rm train python train.py --force-retrain true
@@ -44,7 +63,8 @@ five retained versions.
 
 ## Kestra integration and idempotency
 
-The `train_model` task runs after `quality_checks`. It uses
+The optional `train_model` task runs after `quality_checks` when either
+`train_model` or `force_retrain` is true. It uses
 `de-prediction:latest`, the `pipeline_net` network, PostgreSQL credentials from
 Kestra's existing environment/secret pattern, and `/models`. The task is
 `allowFailure: true`: training errors and promotion rejection are logged, but
@@ -53,10 +73,12 @@ do not fail successful data ingestion, warehouse loading, or quality checks.
 Training selects the latest successful raw batch that has raw rows, matching
 the cleaning and quality-check batch-selection semantics. It records the
 outcome in `/models/last_training.json` and the raw batch ID in promoted-model
-metadata and `current.json`. A subsequent run skips an already-completed batch
-(including a promotion rejection) and logs `TRAIN SKIPPED`; set the flow input
-`force_retrain=true` to bypass this check. Active-model metadata is also used
-to recognize a promoted batch if the separate marker was not written.
+metadata and `current.json`. On an opted-in run, a subsequent run skips an
+already-completed batch (including a promotion rejection) and logs
+`TRAIN SKIPPED`. `force_retrain=true` bypasses this check even when
+`train_model=false`. Active-model metadata is also used to recognize a
+promoted batch if the separate marker was not written. Forced training still
+applies the promotion gate.
 
 The Docker volume `model_store` is explicitly declared in Compose with
 physical name `model_store`. Kestra's Docker task runner mounts that exact

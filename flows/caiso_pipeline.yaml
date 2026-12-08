@@ -4,12 +4,12 @@ description: |
   End-to-end CAISO demand + weather pipeline:
   extract (Kaggle) -> ingest (raw_data) -> clean (pre-load checks, staging)
   -> load (star schema + views, post-load gate) -> quality (SQL checks)
-  -> best-effort prediction-model training.
-  A failing required data task stops later tasks. Model-training failures and
-  promotion rejections are logged but do not fail the data pipeline.
+  -> optional best-effort prediction-model training.
+  Training runs when train_model or force_retrain is true. Training failures
+  and promotion rejections are logged but do not fail the data pipeline.
   Re-running on unchanged data is safe: ingestion skips an already-loaded file
-  hash, the warehouse is refreshed from the latest successful raw batch, and
-  model training skips a batch it has already completed unless forced.
+  hash and the warehouse is refreshed from the latest successful raw batch.
+  Without force_retrain, training skips a raw batch it has already processed.
 
   Kestra 2.0 removed pluginDefaults, so the container image, Docker runner and
   environment are written out on every task below on purpose.
@@ -26,12 +26,18 @@ inputs:
       Demo only. When true, the clean task runs the pre-load failure demo
       (an injected negative demand value) so you can show a failed task and
       the halted downstream tasks. Leave false for normal runs.
+  - id: train_model
+    type: BOOL
+    defaults: false
+    description: >
+      Train a new raw batch in this execution. An already-trained batch is
+      skipped unless force_retrain is true. Leave false to skip new batches.
   - id: force_retrain
     type: BOOL
     defaults: false
     description: >
-      Train the model even when the latest successful raw batch has already
-      been trained. Normally leave false to skip duplicate work.
+      Force training regardless of train_model or whether the latest raw batch
+      was already trained.
 
 # Never let two executions write to the same tables at once.
 concurrency:
@@ -182,11 +188,13 @@ tasks:
   - id: train_model
     type: io.kestra.plugin.scripts.shell.Commands
     description: >
-      Best-effort model training and promotion after data quality passes.
-      Failures and promotion rejections remain visible in this task's logs but
-      do not fail the data pipeline. Unchanged successful batches are skipped
-      unless force_retrain is true.
+      Runs when train_model or force_retrain is true. Without force_retrain,
+      already-processed batches are skipped. With force_retrain, training runs
+      regardless of either input or batch history; the promotion gate still
+      controls publication. Training failures and promotion rejections remain
+      visible in logs but do not fail the data pipeline.
     allowFailure: true
+    runIf: "{{ inputs.train_model or inputs.force_retrain }}"
     timeout: PT30M
     containerImage: de-prediction:latest
     taskRunner:
@@ -208,7 +216,7 @@ tasks:
   - id: success
     type: io.kestra.plugin.core.log.Log
     level: INFO
-    message: "Pipeline finished: data stages and quality checks passed; model training was best-effort (execution {{ execution.id }})."
+    message: "Data pipeline and quality checks finished successfully. Optional model training was controlled by train_model and force_retrain (execution {{ execution.id }})."
 
 errors:
   - id: pipeline_failed
@@ -222,6 +230,9 @@ errors:
 triggers:
   - id: daily_refresh
     type: io.kestra.plugin.core.trigger.Schedule
-    description: Daily 06:00 Cairo time. Idempotent - an unchanged dataset is skipped at ingestion and the warehouse is rebuilt to identical counts.
+    description: Daily 06:00 Cairo time. Model training is disabled for scheduled runs by default.
     cron: "0 6 * * *"
     timezone: Africa/Cairo
+    inputs:
+      train_model: false
+      force_retrain: false
